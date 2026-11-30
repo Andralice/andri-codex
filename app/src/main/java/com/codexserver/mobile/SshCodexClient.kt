@@ -348,7 +348,7 @@ class SshCodexClient(
             JSch.setConfig("keypairgen.eddsa", "com.jcraft.jsch.bc.KeyPairGenEdDSA")
             val knownHost = if (port == 22) host else "[" + host + "]:" + port
             jsch.setKnownHosts(ByteArrayInputStream(
-                (knownHost + " ssh-ed25519 " + PINNED_HOST_KEY + "\n").toByteArray(Charsets.UTF_8)
+                (knownHost + " ssh-ed25519 " + pinnedHostKey() + "\n").toByteArray(Charsets.UTF_8)
             ))
             jsch.addIdentity(
                 "codex-mobile", privateKey.toByteArray(Charsets.UTF_8), null,
@@ -978,7 +978,7 @@ class SshCodexClient(
         JSch.setConfig("keypairgen.eddsa", "com.jcraft.jsch.bc.KeyPairGenEdDSA")
         val knownHost = if (port == 22) host else "[$host]:$port"
         jsch.setKnownHosts(ByteArrayInputStream(
-            (knownHost + " ssh-ed25519 " + PINNED_HOST_KEY + "\n").toByteArray(Charsets.UTF_8)
+            (knownHost + " ssh-ed25519 " + pinnedHostKey() + "\n").toByteArray(Charsets.UTF_8)
         ))
         jsch.addIdentity(
             "codex-video-download", privateKey.toByteArray(Charsets.UTF_8), null,
@@ -1554,6 +1554,11 @@ class SshCodexClient(
 
     fun close() = disconnect(IOException("连接已关闭"), report = false)
 
+    private fun pinnedHostKey(): String = when {
+        host == "113.142.217.35" && port == 49904 -> ANDRI_PINNED_HOST_KEY
+        else -> PINNED_HOST_KEY
+    }
+
     companion object {
         const val RELEASE_ROOT = "/home/ubuntu/codex/mobile-client/releases/"
         const val MAX_UPDATE_BYTES = 200L * 1024 * 1024
@@ -1569,6 +1574,7 @@ class SshCodexClient(
         const val MAX_TERMINAL_OUTPUT_BYTES = 256 * 1024
         val VIDEO_EXTENSIONS = setOf("mp4", "m4v", "mov", "3gp", "webm", "mkv", "avi")
         private const val PINNED_HOST_KEY = "AAAAC3NzaC1lZDI1NTE5AAAAIEW2C/nhNSwYslEGZ5kqoPmpEXFqqYZ9Rv7SSchBBOp+"
+        private const val ANDRI_PINNED_HOST_KEY = "AAAAC3NzaC1lZDI1NTE5AAAAIFTjeijh7ErKCwp9aMJWVza73Cu6rLuwNzybPKtWxTKq"
     }
 }
 
