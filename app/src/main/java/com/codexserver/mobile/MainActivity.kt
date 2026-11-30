@@ -791,6 +791,7 @@ private fun AppMenu(vm: MobileViewModel, thread: CodexThread? = null, openWorksp
     var workspaceDialog by remember { mutableStateOf(false) }
     var globalInstructionsDialog by remember { mutableStateOf(false) }
     var backgroundConnectionDialog by remember { mutableStateOf(false) }
+    var modelRouteDialog by remember { mutableStateOf(false) }
     var fontSettingsDialog by rememberSaveable { mutableStateOf(false) }
     var renameDialog by remember(thread?.id) { mutableStateOf(false) }
     var titleDraft by remember(thread?.id) { mutableStateOf(thread?.title.orEmpty()) }
@@ -810,6 +811,7 @@ private fun AppMenu(vm: MobileViewModel, thread: CodexThread? = null, openWorksp
             DropdownMenuItem(leadingIcon = { LineIcon("refresh") }, text = { Text("刷新") }, enabled = vm.connected && !vm.operationPending("刷新对话", null), onClick = { expanded = false; vm.refresh() })
             DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("工作区与权限") }, enabled = true, onClick = { expanded = false; workspaceDialog = true })
             DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("后台连接设置") }, onClick = { expanded = false; backgroundConnectionDialog = true })
+            DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("模型网络路线") }, enabled = vm.connected, onClick = { expanded = false; modelRouteDialog = true; vm.changeModelRoute("status") })
             DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("字体设置") }, onClick = { expanded = false; fontSettingsDialog = true })
             DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("任务通知设置") }, onClick = {
                 expanded = false
@@ -843,6 +845,7 @@ private fun AppMenu(vm: MobileViewModel, thread: CodexThread? = null, openWorksp
     )
     if (workspaceDialog) ExecutionSettingsDialog(vm) { workspaceDialog = false }
     if (backgroundConnectionDialog) BackgroundConnectionSettingsDialog { backgroundConnectionDialog = false }
+    if (modelRouteDialog) ModelRouteDialog(vm) { modelRouteDialog = false }
     if (fontSettingsDialog) FontSettingsDialog { fontSettingsDialog = false }
     if (globalInstructionsDialog) GlobalInstructionsDialog(vm) { globalInstructionsDialog = false }
 }
