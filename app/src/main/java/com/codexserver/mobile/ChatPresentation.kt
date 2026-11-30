@@ -217,6 +217,35 @@ internal fun processTimelineEntries(items: List<ChatLine>): List<ProcessTimeline
     return entries
 }
 
+/** Collapse adjacent error rows with the same stage into one expandable record. */
+internal fun groupChatErrors(lines: List<ChatLine>): List<ChatLine> {
+    val result = mutableListOf<ChatLine>()
+    lines.forEach { line ->
+        if (line.role != "error") {
+            result += line
+            return@forEach
+        }
+        val previous = result.lastOrNull()
+        if (previous?.role == "errorGroup" && previous.stage == line.stage) {
+            result[result.lastIndex] = previous.copy(
+                processItems = previous.processItems + line
+            )
+        } else if (previous?.role == "error" && previous.stage == line.stage) {
+            result[result.lastIndex] = ChatLine(
+                role = "errorGroup",
+                text = "",
+                id = "errorGroup:${previous.id}",
+                turnId = previous.turnId,
+                stage = previous.stage,
+                processItems = listOf(previous, line)
+            )
+        } else {
+            result += line
+        }
+    }
+    return result
+}
+
 /** One expanded answer per turn; preceding commentary, tools and in-thread questions share a folded record.
  * Older servers omit phase, so their last non-commentary message is the answer. */
 internal fun foldCompletedProcessLines(source: List<ChatLine>, activeTurnId: String?, threadRunning: Boolean): List<ChatLine> {

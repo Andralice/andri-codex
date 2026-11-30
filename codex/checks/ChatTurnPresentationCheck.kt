@@ -92,6 +92,15 @@ class ChatTurnPresentationCheck {
         assertEquals(unscoped, foldCompletedProcessLines(unscoped, null, false))
     }
 
+    @Test fun activeProgressStaysAfterMessagesQueuedDuringItsTurn() {
+        val active = progress("active", turn = "running")
+        val queued = ChatLine("user", "稍后处理这张图片", "queued")
+        val folded = foldCompletedProcessLines(listOf(active, queued), "running", true)
+        val arranged = placeActiveProcessAtReadingEdge(folded, "running", true)
+        assertEquals(listOf("queued", "thought:running"), arranged.map { it.id })
+        assertEquals(folded, placeActiveProcessAtReadingEdge(folded, "running", false))
+    }
+
     @Test fun progressAndCommandsKeepTheirOriginalExecutionOrder() {
         val firstProgress = ChatLine("assistant", "先检查", "progress-1", "turn", phase = "commentary")
         val firstProgressContinuation = ChatLine("assistant", "继续检查", "progress-1b", "turn", phase = "commentary")

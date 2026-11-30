@@ -19,6 +19,8 @@ from thread_gateway import Gateway, Session
 
 
 requests = []
+slow_model_started = threading.Event()
+release_slow_model = threading.Event()
 
 
 class Model(BaseHTTPRequestHandler):
@@ -31,6 +33,9 @@ class Model(BaseHTTPRequestHandler):
         answered = any(i.get("type") == "function_call_output" for i in body.get("input", []))
         users = [item for item in body.get("input", []) if item.get("role") == "user"]
         bootstrap = bool(users and "GATEWAY_BOOTSTRAP" in json.dumps(users[-1]))
+        if bootstrap and "GATEWAY_BOOTSTRAP_SLOW" in json.dumps(users[-1]):
+            slow_model_started.set()
+            release_slow_model.wait(15)
         if answered or bootstrap:
             item = {"type": "message", "id": "msg_done", "role": "assistant", "status": "completed",
                     "content": [{"type": "output_text", "text": "fixture answer received", "annotations": []}]}
@@ -70,6 +75,8 @@ def until(client, method, observed=None):
 def main():
     results = {}
     root = Path(tempfile.mkdtemp(prefix="gateway-check-", dir=REPO / "codex"))
+    from fixture_runtime import isolated_codex_env
+    fixture_env = isolated_codex_env(root)
     model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
     threading.Thread(target=model.serve_forever, daemon=True).start()
     paths = {name: str(root / (name + ".sock")) for name in ("mobile", "desktop")}
@@ -91,7 +98,7 @@ def main():
                            str(Path.home() / ".local/bin/codex"), "--catalog", str(root / "catalog.json"),
                            "--run", *command[1:]]
             with (root / (name + ".log")).open("w") as log:
-                processes.append(subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=log, start_new_session=True))
+                processes.append(subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=log, start_new_session=True, env=fixture_env))
         deadline = time.monotonic() + 20
         while not all(Path(p).exists() for p in paths.values()):
             assert time.monotonic() < deadline, "Fixture backends failed to start"
@@ -186,6 +193,57 @@ def main():
         assert "request_user_input_async" not in mobile_tools
         assert "send_user_message_async" not in mobile_tools
         results["mobile_blocking_question_policy_preserved"] = True
+        # Leave new, unarchived test sessions in the same backend as a public
+        # conversation. The sidebar must hide them immediately, before cleanup.
+        from check_task_monitor_mobile_preferences import completed
+        public_provider = "local_gateway_check"
+        public_config = {**config, "model_provider": public_provider,
+                         "model_providers." + public_provider: config["model_providers.gateway_fixture"]}
+        public = client.call("thread/start", {"cwd": str(REPO), "model": "gpt-6-luna",
+            "modelProvider": public_provider, "config": public_config,
+            "sandbox": "read-only", "approvalPolicy": "never"})["thread"]["id"]
+        threads.append((paths["mobile"], public))
+        turn = client.call("turn/start", {"threadId": public, "input": [{"type": "text", "text": "GATEWAY_BOOTSTRAP"}]})["turn"]["id"]
+        completed(client, public, turn)
+        internal = client.call("thread/start", {"cwd": str(root), "model": "gpt-6-luna",
+            "modelProvider": "gateway_fixture", "config": config,
+            "sandbox": "read-only", "approvalPolicy": "never"})["thread"]["id"]
+        threads.append((paths["mobile"], internal))
+        turn = client.call("turn/start", {"threadId": internal, "input": [{"type": "text", "text": "GATEWAY_BOOTSTRAP"}]})["turn"]["id"]
+        completed(client, internal, turn)
+        with Rpc(paths["mobile"]) as rpc:
+            raw = rpc.call("thread/list", {"limit": 100, "archived": False, "modelProviders": []})["data"]
+            assert {public, internal} <= {row["id"] for row in raw}
+        params = {"limit": 1, "archived": False, "modelProviders": [],
+                  "sortKey": "updated_at", "sortDirection": "desc"}
+        page = client.call("thread/list", params)
+        assert [row["id"] for row in page["data"]] == [public], page
+        assert not page.get("nextCursor") or page["nextCursor"] != params.get("cursor")
+        results["first_page_skips_new_unarchived_fixture_sessions"] = True
+        started = {m["params"]["thread"]["id"] for m in client.notifications if m.get("method") == "thread/started"}
+        assert public in started and internal not in started, started
+        results["public_started_event_kept_and_fixture_started_event_hidden"] = True
+        # A new run owned by desktop must be discoverable from the mobile list
+        # even though mobile itself has not loaded or resumed that thread.
+        with Rpc(paths["desktop"]) as desktop:
+            desktop_task = desktop.call("thread/start", {"cwd": str(REPO), "model": "gpt-6-luna",
+                "modelProvider": public_provider, "config": public_config,
+                "sandbox": "read-only", "approvalPolicy": "never"})["thread"]["id"]
+            threads.append((paths["desktop"], desktop_task))
+            turn = desktop.call("turn/start", {"threadId": desktop_task,
+                "input": [{"type": "text", "text": "GATEWAY_BOOTSTRAP_SLOW"}]})["turn"]["id"]
+            assert slow_model_started.wait(5)
+            with Rpc(paths["mobile"]) as mobile:
+                raw = mobile.call("thread/list", {"limit": 100, "archived": False, "modelProviders": []})["data"]
+                snapshot = next(row for row in raw if row["id"] == desktop_task)
+                assert snapshot["status"]["type"] != "active", "Probe must reproduce the stale mobile snapshot"
+            listed = client.call("thread/list", {**params, "limit": 100})["data"]
+            assert next(row for row in listed if row["id"] == desktop_task)["status"]["type"] == "active"
+            with Rpc(paths["mobile"]) as mobile:
+                assert desktop_task not in mobile.call("thread/loaded/list", {"limit": 100})["data"]
+            results["new_desktop_run_is_discovered_without_mobile_ownership_claim"] = True
+            release_slow_model.set()
+            completed(desktop, desktop_task, turn)
         # Explicitly force colliding server IDs: answers must reach only their origin.
         class FakeClient:
             def send(self, _):
@@ -209,6 +267,7 @@ def main():
         print(json.dumps(results, indent=2))
         (root / "results.json").write_text(json.dumps(results, indent=2))
     finally:
+        release_slow_model.set()
         (root / "requests.json").write_text(json.dumps(requests, ensure_ascii=False, indent=2))
         if client:
             client.close()

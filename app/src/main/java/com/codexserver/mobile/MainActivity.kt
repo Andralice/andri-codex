@@ -1767,9 +1767,9 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
     val monitorActiveTurnId = activeTurnId?.takeIf { it.isNotBlank() }
         ?: if (running) sourceMessages.lastOrNull { it.turnId.isNotBlank() }?.turnId else null
     val messages = remember(visibleMessages, activeTurnId, running) {
-        placeActiveProcessAtReadingEdge(
+        groupChatErrors(placeActiveProcessAtReadingEdge(
             foldCompletedProcessLines(visibleMessages, activeTurnId, running), activeTurnId, running
-        )
+        ))
     }
     // Only the newest unanswered question group may be interactive. An assistant can emit
     // another question or explanatory text before the user replies; checking merely for a
@@ -1994,6 +1994,7 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
                         fadeOutSpec = tween(130)).fillMaxWidth().padding(top = 24.dp)) {
                         when (line.role) {
                             "error" -> TimelineError(line)
+                            "errorGroup" -> TimelineErrorGroup(line)
                             "monitor" -> MonitorFollowupRecord(line, thread, vm, running && line.turnId == monitorActiveTurnId, ::openChatLink)
                             "thought" -> TimelineOutput(line, vm, ::openChatLink)
                             "tool", "request" -> TimelineOutput(line, vm, ::openChatLink)
@@ -4808,6 +4809,86 @@ private fun TimelineError(line: ChatLine) {
             exit = fadeOut(tween(100)) + shrinkVertically()) {
             SelectionContainer {
                 Text(line.text, Modifier.fillMaxWidth().padding(horizontal = 4.dp), fontSize = 13.sp, lineHeight = 21.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TimelineErrorGroup(line: ChatLine) {
+    val errors = line.processItems
+    var expanded by rememberSaveable(line.id) { mutableStateOf(false) }
+    Column(
+        horizontalAlignment = Alignment.Start,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.animateContentSize(tween(180))
+    ) {
+        Surface(
+            onClick = { expanded = !expanded },
+            color = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(13.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+        ) {
+            Row(
+                Modifier.padding(horizontal = 12.dp).heightIn(min = 44.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                Box(
+                    Modifier.size(20.dp).background(Color(0xFFF6E4DE), RoundedCornerShape(6.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("!", color = MaterialTheme.colorScheme.error, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        line.stage.ifBlank { "任务出现异常" },
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "${errors.size} 条错误 · ${if (expanded) "已展开" else "已折叠"}",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Text(if (expanded) "⌃" else "⌄", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        AnimatedVisibility(
+            expanded,
+            enter = fadeIn(tween(140)) + expandVertically(),
+            exit = fadeOut(tween(100)) + shrinkVertically()
+        ) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                errors.forEachIndexed { index, error ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(11.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                Box(Modifier.size(16.dp).background(Color(0xFFF6E4DE), RoundedCornerShape(5.dp)),
+                                    contentAlignment = Alignment.Center) {
+                                    Text("!", color = MaterialTheme.colorScheme.error, fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold)
+                                }
+                                Text("第 ${index + 1} 条", fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            SelectionContainer {
+                                Text(error.text, Modifier.fillMaxWidth(), fontSize = 13.sp, lineHeight = 21.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
