@@ -1178,7 +1178,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 recovery.connected(token, connectionTime())
                 reconnectOnForeground = true
                 settings.edit().putBoolean("autoReconnect", true).apply()
-                status = "已通过 SSH 连接到 82"
+                status = "已通过 SSH 连接到 ${host.trim()}"
                 synchronizeInBackground(connection, restoreSubscription = true)
                 flushPendingChatDiagnostics()
                 checkForUpdate()
@@ -2284,7 +2284,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 connected = true
                 connecting = false
-                status = "已通过 SSH 连接到 82"
+                status = "已通过 SSH 连接到 ${host.trim()}"
                 synchronizeInBackground(retained, restoreSubscription = true)
                 flushPendingChatDiagnostics()
                 checkForUpdate()

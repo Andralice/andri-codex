@@ -393,6 +393,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 val destination = when {
+                    !vm.connected && !vm.recoveringConnection -> "connection"
                     !vm.connected && vm.connecting && vm.privateKey.isNotBlank() && vm.activeThread == null && !vm.hasCachedSession -> "connecting"
                     !vm.connected && vm.activeThread == null && !vm.hasCachedSession -> "connection"
                     vm.managerPageVisible -> "manager"
