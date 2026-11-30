@@ -489,8 +489,33 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     }
     private var cacheWriteJob: Job? = null
     private val secrets = runCatching { SecureStore(application) }.getOrNull()
-    var host by mutableStateOf(settings.getString("host", "82.156.142.57").orEmpty())
-    var port by mutableStateOf(settings.getString("port", "22").orEmpty())
+    internal var modelRoute by mutableStateOf("")
+    internal var modelRouteBusy by mutableStateOf(false)
+    internal var modelRouteMessage by mutableStateOf("")
+
+    internal fun changeModelRoute(action: String) {
+        val connection = client ?: run { modelRouteMessage = "请先连接服务器。"; return }
+        if (modelRouteBusy) return
+        val command = modelRouteCommand(action)
+        modelRouteBusy = true
+        modelRouteMessage = ""
+        viewModelScope.launch {
+            try {
+                val result = connection.executeWorkspaceCommand(WORKSPACE_ROOT, command)
+                requireCurrent(connection)
+                modelRoute = parseModelRoute(result)
+                modelRouteMessage = if (action == "status") "已读取服务器当前配置。" else
+                    "切换命令已执行；服务将重启，进行中的任务可能中断，连接可能需要恢复。"
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                modelRoute = ""
+                modelRouteMessage = "操作未确认：${failure.message ?: "连接失败"}。请重新连接后查询当前路线。"
+            } finally { modelRouteBusy = false }
+        }
+    }
+
+    var host by mutableStateOf(settings.getString("host", "113.142.217.35").orEmpty())
+    var port by mutableStateOf(settings.getString("port", "49904").orEmpty())
     var username by mutableStateOf(settings.getString("username", "ubuntu").orEmpty())
     var cwd by mutableStateOf(settings.getString("cwd", WORKSPACE_ROOT).orEmpty().let { if (it.isBlank() || it.trimEnd('/') == "/home/ubuntu") WORKSPACE_ROOT else it })
     private var defaultMode by mutableStateOf(runCatching { ExecutionMode.valueOf(settings.getString("executionMode", "ASK").orEmpty()) }.getOrDefault(ExecutionMode.ASK))
@@ -579,7 +604,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         private set
     var synchronizing by mutableStateOf(false)
         private set
-    var status by mutableStateOf("通过 SSH 连接 82，管理多个 Andri 长对话")
+    var status by mutableStateOf("通过 SSH 连接服务器，管理多个 Andri 长对话")
     var error by mutableStateOf(if (secrets == null) "手机安全存储不可用；本次连接仍可使用，密钥不会持久保存" else "")
     var model by mutableStateOf("gpt-6-luna")
     private var defaultReasoningEffort by mutableStateOf(settings.getString("reasoningEffort", "medium").orEmpty().ifBlank { "medium" })
