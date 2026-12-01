@@ -155,10 +155,6 @@ import io.noties.markwon.linkify.LinkifyPlugin
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.ext.tables.TablePlugin
 import io.noties.markwon.ext.tasklist.TaskListPlugin
-import dev.chrisbanes.haze.HazeStyle
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.hazeChild
-import dev.chrisbanes.haze.haze
 import kotlin.math.roundToInt
 
 private val LightColors = lightColorScheme(
@@ -1804,11 +1800,11 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
         it.role == "thought" && it.turnId == activeTurnId && it.status == "inProgress"
     }
     val list = rememberLazyListState()
+    val headerHazeState = rememberFrostedBackdropState()
     var expanded by rememberSaveable(thread.id) { mutableStateOf(true) }
     var focusComposer by rememberSaveable(thread.id) { mutableStateOf(messages.isEmpty()) }
     var composerHeight by remember { mutableStateOf(64.dp) }
     val density = LocalDensity.current
-    val hazeState = remember { HazeState() }
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = remember { FocusRequester() }
     val draft = vm.drafts[thread.id].orEmpty()
@@ -1934,7 +1930,7 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
         }
     }
     CompositionLocalProvider(LocalMessageNavigation provides swipeTarget.takeIf { isActive && sidebarState.isClosed }) {
-    Column(Modifier.fillMaxSize().haze(state = hazeState)
+    Column(Modifier.fillMaxSize()
         .pageNavigationSwipe(isActive && sidebarState.isClosed, swipeTarget)) {
         ErrorText(vm.error)
         val requestsForDialog = vm.requests.filterNot { request ->
@@ -1968,8 +1964,8 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
             }
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,
-                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 68.dp, bottom = 20.dp),
+            LazyColumn(Modifier.fillMaxSize().frostedSource(headerHazeState), state = list, reverseLayout = true,
+                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 72.dp, bottom = 20.dp),
                 verticalArrangement = Arrangement.Bottom) {
                 // reverseLayout places the first item at the physical bottom. Keep a real
                 // spacer here so the last message clears the floating composer.
@@ -2034,32 +2030,14 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
                     if (!vm.historyCursors[thread.id].isNullOrBlank()) TextButton(vm::loadOlder, enabled = vm.connected && !vm.operationPending("加载历史")) { ActionLabel("arrow-up", "查看更早的消息", iconSize = 14.dp, fontSize = 12.sp) }
                 }
             }
-            Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(68.dp).hazeChild(
-                state = hazeState,
-                style = HazeStyle(blurRadius = 18.dp,
-                    tints = emptyList(),
-                    backgroundColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f))
-            ), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp),
-                    modifier = Modifier.padding(horizontal = 68.dp)) {
-                    Text(thread.title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(vm.currentExecution.cwd.trimEnd('/').substringAfterLast('/').ifBlank { "/" },
-                        fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                Surface(Modifier.align(Alignment.CenterStart).padding(start = 14.dp).size(48.dp),
-                    shape = CircleShape, color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), shadowElevation = 2.dp) {
-                    IconButton(onClick = { sidebarScope.launch { sidebarState.open() } },
-                        modifier = Modifier.semantics { contentDescription = "返回对话列表" }) { LineIcon("back") }
-                }
-                Surface(Modifier.align(Alignment.CenterEnd).padding(end = 14.dp).size(48.dp),
-                    shape = CircleShape, color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), shadowElevation = 2.dp) {
-                    AppMenu(vm, thread)
-                }
-            }
+            // The blur source is the LazyColumn above. The effect is its sibling,
+            // never its descendant (Haze 1.0 rejects that hierarchy during drawing).
+            FrostedChatHeader(
+                state = headerHazeState, title = thread.title,
+                project = vm.currentExecution.cwd.trimEnd('/').substringAfterLast('/').ifBlank { "/" },
+                onBack = { sidebarScope.launch { sidebarState.open() } },
+                modifier = Modifier.align(Alignment.TopCenter)
+            ) { AppMenu(vm, thread) }
             // Only the rounded surface receives input; there is no opaque rectangular footer.
             Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 12.dp).padding(top = 18.dp, bottom = 18.dp)) {
                 androidx.compose.animation.AnimatedVisibility(!expanded, modifier = Modifier.align(Alignment.BottomStart),
