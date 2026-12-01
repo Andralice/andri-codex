@@ -23,7 +23,7 @@ internal fun parseModelRoute(result: RemoteCommandOutput): String {
 
 @Composable
 internal fun ModelRouteDialog(vm: MobileViewModel, onDismiss: () -> Unit) {
-    AlertDialog(
+    SettingsDetail(
         onDismissRequest = onDismiss,
         title = { Text("模型网络路线") },
         text = {

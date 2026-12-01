@@ -901,6 +901,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     val activeThread: CodexThread? get() = threads.firstOrNull { it.id == activeId }
 
     init {
+        ConnectionDiagnostics.initialize(application)
         observeVideoDownloads()
         settings.all.forEach { (key, value) ->
             if (key.startsWith("thread.") && key.endsWith(".lastTaskStatus") && value is String) {
@@ -1131,6 +1132,9 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val token = recovery.begin(connectionTime(), automatic) ?: return
+        ConnectionDiagnostics.event("connection_attempt", JSONObject()
+            .put("automatic", automatic).put("generation", token).put("foreground", inForeground)
+            .put("serviceActive", ConnectionKeepAliveService.isActive()), ConnectionDiagnostics.networkSnapshot(getApplication()))
         if (!automatic) reconnectJob?.cancel()
         connecting = true
         synchronizationJob?.cancel()
@@ -1176,6 +1180,10 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 connected = true
                 connecting = false
                 recovery.connected(token, connectionTime())
+                ConnectionDiagnostics.event("connection_established", JSONObject()
+                    .put("diagnosticId", connection.diagnosticId).put("generation", token)
+                    .put("foreground", inForeground).put("serviceActive", ConnectionKeepAliveService.isActive()),
+                    ConnectionDiagnostics.networkSnapshot(getApplication()))
                 reconnectOnForeground = true
                 settings.edit().putBoolean("autoReconnect", true).apply()
                 status = "已通过 SSH 连接到 82"
@@ -1188,6 +1196,11 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 if (client === connection && recovery.isCurrent(token)) {
                     ConnectionKeepAliveService.clear(connection)
                     recovery.failed(token, connectionTime())
+                    ConnectionDiagnostics.event("connection_attempt_failed", JSONObject()
+                        .put("diagnosticId", connection.diagnosticId).put("generation", token)
+                        .put("stage", connectionStage).put("foreground", inForeground)
+                        .put("errorType", e::class.java.simpleName).put("reason", connectionErrorCategory(e))
+                        .put("nextDelayMs", recovery.delayMillis(connectionTime())), ConnectionDiagnostics.networkSnapshot(getApplication()))
                     client = null
                     connected = false
                     error = if (!connectionFailureNeedsAttention(automatic, e)) ""
@@ -1388,7 +1401,11 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             retryConnection(
                 shouldRetry = { (inForeground || ConnectionKeepAliveService.isActive()) && reconnectOnForeground && !connected },
                 delayMillis = { recovery.delayMillis(connectionTime()).coerceAtLeast(2_000) },
-                onWaiting = { wait -> status = "连接中断，${wait / 1000} 秒后自动重连" },
+                onWaiting = { wait ->
+                    ConnectionDiagnostics.event("reconnect_wait", JSONObject().put("delayMs", wait)
+                        .put("foreground", inForeground).put("serviceActive", ConnectionKeepAliveService.isActive()))
+                    status = "连接中断，${wait / 1000} 秒后自动重连"
+                },
                 attempt = {
                     if (connectionJob?.isActive != true) {
                         connect(preserveUpdateState = true, automatic = true)
@@ -1401,6 +1418,9 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     /** Called on the main thread by the service, including after process recreation. */
     fun maintainBackgroundConnection(networkChanged: Boolean = false) {
+        if (networkChanged || connected && client?.isAlive() != true) ConnectionDiagnostics.event("maintenance_recovery", JSONObject()
+            .put("networkChanged", networkChanged).put("connected", connected).put("foreground", inForeground)
+            .put("connectionJobActive", connectionJob?.isActive == true), ConnectionDiagnostics.networkSnapshot(getApplication()))
         if (!reconnectOnForeground) return
         if (networkChanged || connected && client?.isAlive() != true) {
             reconnectJob?.cancel()
@@ -1417,6 +1437,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun disconnect() {
+        ConnectionDiagnostics.event("user_disconnect", JSONObject().put("connected", connected).put("foreground", inForeground))
         runningConversationRecovery.remember(running.keys.toList())
         resetActions()
         flushAllAgentDeltas()
@@ -2271,6 +2292,9 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onForeground() {
         inForeground = true
+        ConnectionDiagnostics.event("app_foreground", JSONObject().put("connected", connected)
+            .put("connecting", connecting).put("serviceActive", ConnectionKeepAliveService.isActive()),
+            ConnectionDiagnostics.networkSnapshot(getApplication()))
         runningConversationRecovery.remember(settings.getStringSet("sync.runningAtLeaveThreadIds", emptySet()).orEmpty().toList())
         foregroundStartedAt = System.nanoTime()
         foregroundGeneration++
@@ -2293,6 +2317,10 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         }
         val connection = client
         if (connected && (connection == null || !connection.isAlive())) {
+            ConnectionDiagnostics.event("connection_lost", JSONObject()
+                .put("diagnosticId", connection?.diagnosticId.orEmpty()).put("wasConnected", true)
+                .put("foreground", true).put("serviceActive", ConnectionKeepAliveService.isActive())
+                .put("reason", "connection_not_alive"), ConnectionDiagnostics.networkSnapshot(getApplication()))
             synchronizationJob?.cancel()
             synchronizing = false
             connection?.let {
@@ -2344,6 +2372,9 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onBackground() {
         inForeground = false
+        ConnectionDiagnostics.event("app_background", JSONObject().put("connected", connected)
+            .put("connecting", connecting).put("serviceActive", ConnectionKeepAliveService.isActive()),
+            ConnectionDiagnostics.networkSnapshot(getApplication()))
         val runningAtLeave = running.keys.toSet()
         settings.edit().putStringSet("sync.runningAtLeaveThreadIds", runningAtLeave).apply()
         runningConversationRecovery.remember(runningAtLeave)
@@ -3064,6 +3095,11 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun handleEvent(event: JSONObject) {
         if (event.has("localError")) {
+            ConnectionDiagnostics.event("connection_lost", JSONObject()
+                .put("diagnosticId", client?.diagnosticId.orEmpty()).put("wasConnected", connected)
+                .put("foreground", inForeground).put("serviceActive", ConnectionKeepAliveService.isActive())
+                .put("reason", connectionErrorCategory(IllegalStateException(event.text("localError")))),
+                ConnectionDiagnostics.networkSnapshot(getApplication()))
             runningConversationRecovery.remember(running.keys.toList())
             resetActions()
             flushAllAgentDeltas()

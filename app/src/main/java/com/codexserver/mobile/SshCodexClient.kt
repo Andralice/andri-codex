@@ -317,6 +317,13 @@ class SshCodexClient(
         val elapsed = (System.nanoTime() - connectionStartedAt) / 1_000_000
         android.util.Log.d("AndriConnection", "[$diagnosticId] $stage elapsed=${elapsed}ms")
         recordConnectionTiming(stage, elapsed)
+        ConnectionDiagnostics.event("connection_stage", JSONObject()
+            .put("diagnosticId", diagnosticId)
+            .put("stage", stage)
+            .put("elapsedMs", elapsed)
+            .put("sshConnected", session?.isConnected == true)
+            .put("channelConnected", channel?.isConnected == true)
+            .put("websocketOpen", websocket?.isOpen == true))
         onConnectionStage(stage)
     }
 
@@ -434,11 +441,23 @@ class SshCodexClient(
                 }
                 override fun onClose(code: Int, reason: String, remote: Boolean) {
                     val details = synchronized(stderr) { stderr.toString().trim().takeLast(800) }
+                    ConnectionDiagnostics.event("websocket_closed", JSONObject()
+                        .put("diagnosticId", diagnosticId)
+                        .put("code", code)
+                        .put("hasReason", reason.isNotBlank())
+                        .put("remote", remote)
+                        .put("stderrTailPresent", details.isNotBlank()))
                     disconnect(IllegalStateException(
                         "SSH/Codex 通道已关闭 (" + code + ") " + reason + if (details.isBlank()) "" else "\n" + details
                     ), report = true)
                 }
-                override fun onError(error: Exception) { disconnect(error, report = true) }
+                override fun onError(error: Exception) {
+                    ConnectionDiagnostics.event("websocket_error", JSONObject()
+                        .put("diagnosticId", diagnosticId)
+                        .put("errorType", error::class.java.simpleName)
+                        .put("reason", connectionErrorCategory(error)))
+                    disconnect(error, report = true)
+                }
             }
             websocket = ws
             ws.connectionLostTimeout = 30
@@ -1536,6 +1555,14 @@ class SshCodexClient(
 
     private fun disconnect(error: Exception, report: Boolean) {
         if (!closed.compareAndSet(false, true)) return
+        ConnectionDiagnostics.event("transport_closed", JSONObject()
+            .put("diagnosticId", diagnosticId)
+            .put("errorType", error::class.java.simpleName)
+            .put("reason", connectionErrorCategory(error))
+            .put("reportToViewModel", report)
+            .put("sshConnectedBeforeClose", session?.isConnected == true)
+            .put("channelConnectedBeforeClose", channel?.isConnected == true)
+            .put("websocketOpenBeforeClose", websocket?.isOpen == true))
         pending.values.forEach { it.completeExceptionally(error) }
         pending.clear()
         pendingSettings.values.forEach { it.completeExceptionally(error) }
