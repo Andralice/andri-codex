@@ -798,8 +798,8 @@ private fun AppMenu(vm: MobileViewModel, thread: CodexThread? = null, openWorksp
     var renameDialog by remember(thread?.id) { mutableStateOf(false) }
     var titleDraft by remember(thread?.id) { mutableStateOf(thread?.title.orEmpty()) }
     Box {
-        BadgedBox(badge = { if (vm.requests.isNotEmpty()) Badge { Text(vm.requests.size.toString()) } }) {
-            IconButton({ expanded = true }, modifier = Modifier.semantics { contentDescription = "更多选项" }) { LineIcon("more") }
+        PendingRequestMenuButton(requestCount = vm.requests.size, onClick = { expanded = true }) {
+            LineIcon("more", Modifier.size(20.dp))
         }
         DropdownMenu(expanded, { expanded = false }, shape = RoundedCornerShape(18.dp),
             containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp,
@@ -1801,6 +1801,7 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
     }
     val list = rememberLazyListState()
     val headerHazeState = rememberFrostedBackdropState()
+    var headerHeight by remember { mutableStateOf(60.dp) }
     var expanded by rememberSaveable(thread.id) { mutableStateOf(true) }
     var focusComposer by rememberSaveable(thread.id) { mutableStateOf(messages.isEmpty()) }
     var composerHeight by remember { mutableStateOf(64.dp) }
@@ -1937,9 +1938,6 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
             request.text("method") == "item/tool/requestUserInput" &&
                 request.optJSONObject("params")?.text("threadId") == thread.id
         }
-        if (requestsForDialog.isNotEmpty()) TextButton({ vm.openPendingRequest(requestsForDialog.first().get("id").toString()) }) {
-            Text("待处理问答与审批 · ${requestsForDialog.size} 项", fontSize = 12.sp)
-        }
         val queuedTasks = vm.queuedTasks[thread.id].orEmpty()
         var queueExpanded by rememberSaveable(thread.id) { mutableStateOf(false) }
         if (queuedTasks.isNotEmpty()) Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
@@ -1965,7 +1963,7 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(Modifier.fillMaxSize().frostedSource(headerHazeState), state = list, reverseLayout = true,
-                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 72.dp, bottom = 20.dp),
+                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = headerHeight + 12.dp, bottom = 20.dp),
                 verticalArrangement = Arrangement.Bottom) {
                 // reverseLayout places the first item at the physical bottom. Keep a real
                 // spacer here so the last message clears the floating composer.
@@ -2036,7 +2034,13 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
                 state = headerHazeState, title = thread.title,
                 project = vm.currentExecution.cwd.trimEnd('/').substringAfterLast('/').ifBlank { "/" },
                 onBack = { sidebarScope.launch { sidebarState.open() } },
-                modifier = Modifier.align(Alignment.TopCenter)
+                pendingApprovalCount = requestsForDialog.size,
+                onOpenApprovals = {
+                    requestsForDialog.firstOrNull()?.let { vm.openPendingRequest(it.get("id").toString()) }
+                },
+                modifier = Modifier.align(Alignment.TopCenter).onSizeChanged {
+                    headerHeight = with(density) { it.height.toDp() }
+                }
             ) { AppMenu(vm, thread) }
             // Only the rounded surface receives input; there is no opaque rectangular footer.
             Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 12.dp).padding(top = 18.dp, bottom = 18.dp)) {
