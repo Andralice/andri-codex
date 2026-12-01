@@ -14,6 +14,7 @@ import android.net.Network
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import org.json.JSONObject
 
 /** Owns background execution, while the Activity and service share one process session. */
 class ConnectionKeepAliveService : Service() {
@@ -67,6 +68,10 @@ class ConnectionKeepAliveService : Service() {
             // Timeout bounds the lock if maintenance stops unexpectedly; renew while connected.
             wakeLock?.acquire(120_000L)
             val session = ConnectionSession.get(application)
+            ConnectionDiagnostics.event("background_maintenance", JSONObject()
+                .put("connected", session.connected)
+                .put("connecting", session.connecting)
+                .put("serviceActive", true), ConnectionDiagnostics.networkSnapshot(application))
             session.maintainBackgroundConnection()
             val text = if (session.connected) "服务器已连接 · 可在后台接收任务进度"
                 else if (session.connecting) "正在建立服务器连接"
@@ -85,12 +90,19 @@ class ConnectionKeepAliveService : Service() {
         override fun onAvailable(network: Network) {
             val changed = lastNetwork != null && lastNetwork != network
             lastNetwork = network
+            ConnectionDiagnostics.event("network_available", JSONObject().put("changed", changed), ConnectionDiagnostics.networkSnapshot(application))
             ConnectionSession.get(application).maintainBackgroundConnection(networkChanged = changed)
+        }
+
+        override fun onLost(network: Network) {
+            ConnectionDiagnostics.event("network_lost", JSONObject().put("wasCurrent", lastNetwork == network), ConnectionDiagnostics.networkSnapshot(application))
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        ConnectionDiagnostics.initialize(application)
+        ConnectionDiagnostics.event("service_created", JSONObject().put("serviceActive", true), ConnectionDiagnostics.networkSnapshot(application))
         service = this
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, notification())
@@ -102,11 +114,18 @@ class ConnectionKeepAliveService : Service() {
         runCatching {
             connectivity?.registerDefaultNetworkCallback(networkCallback, handler)
             networkCallbackRegistered = connectivity != null
-        }.onFailure { android.util.Log.w("AndriConnection", "Network monitoring unavailable", it) }
+        }.onFailure {
+            ConnectionDiagnostics.event("network_monitor_registration_failed", JSONObject().put("errorType", it::class.java.simpleName))
+            android.util.Log.w("AndriConnection", "Network monitoring unavailable", it)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         client = pendingClient ?: client
+        ConnectionDiagnostics.event("service_start_command", JSONObject()
+            .put("action", intent?.action.orEmpty())
+            .put("hasClient", client != null),
+            ConnectionDiagnostics.networkSnapshot(application))
         pendingClient = null
         val restore = getSharedPreferences("connection", MODE_PRIVATE).getBoolean("autoReconnect", false)
         if (client == null && !restore) {
@@ -121,6 +140,7 @@ class ConnectionKeepAliveService : Service() {
     }
 
     override fun onDestroy() {
+        ConnectionDiagnostics.event("service_destroyed", JSONObject().put("serviceActive", false), ConnectionDiagnostics.networkSnapshot(application))
         handler.removeCallbacksAndMessages(null)
         if (networkCallbackRegistered) runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
         wakeLock?.let { if (it.isHeld) it.release() }
