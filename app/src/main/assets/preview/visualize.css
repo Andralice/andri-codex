@@ -1,5 +1,5 @@
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   background-color: var(
     --background,
     var(--color-background-primary, light-dark(rgb(255 255 255), rgb(24 24 24)))

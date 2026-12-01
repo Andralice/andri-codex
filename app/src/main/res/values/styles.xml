@@ -1,8 +1,8 @@
 <resources>
     <style name="Base.Theme.CodexServer" parent="android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">#F3F1EB</item>
-        <item name="android:statusBarColor">#F3F1EB</item>
-        <item name="android:navigationBarColor">#F3F1EB</item>
+        <item name="android:windowBackground">#FFFFFF</item>
+        <item name="android:statusBarColor">#FFFFFF</item>
+        <item name="android:navigationBarColor">#FFFFFF</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:colorAccent">#8A5734</item>
     </style>
