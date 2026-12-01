@@ -17,11 +17,14 @@ import socketserver
 import struct
 import threading
 import time
+import subprocess
+import sys
 
 from task_monitor_rpc import Rpc, RpcError
 from thread_visibility import hidden_from_thread_list
 from task_monitor_presentation import MonitorPresentation
 from scheduled_tasks import ScheduleError, api as scheduled_task_api
+import model_providers
 
 
 MAX_MESSAGE = 16 * 1024 * 1024
@@ -215,6 +218,7 @@ class Session:
         self.client, self.paths = client, paths
         self.backends, self.owners = {}, {}
         self.initialize_params = None
+        self.monitor_runtime = monitor_runtime
         self.presentation = MonitorPresentation(monitor_runtime)
         self.hidden_threads = set()
         self.explicit_threads = set()
@@ -281,6 +285,81 @@ class Session:
     def error(self, request_id):
         self.client.send({"id": request_id, "error": {"code": -32001,
                           "message": "连接任务所在的服务失败；请重连后核对任务状态。请求未自动重发。"}})
+
+    def provider_catalog_path(self):
+        config_path = Path.home() / ".codex" / "config.toml"
+        raw = next((line.split("=", 1)[1].strip() for line in config_path.read_text(encoding="utf-8").splitlines()
+                    if line.lstrip().startswith("model_catalog_json") and "=" in line), "")
+        try:
+            path = json.loads(raw)
+        except (TypeError, ValueError):
+            path = None
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise ValueError("模型目录尚未配置为可重载的服务器目录。")
+        return path
+
+    def activate_provider(self, provider):
+        provider_id = provider["id"]
+        env_key = "ANDRI_PROVIDER_" + provider_id.upper().replace("-", "_") + "_API_KEY"
+        edits = [
+            {"keyPath": "model_provider", "value": provider_id, "mergeStrategy": "replace"},
+            {"keyPath": "model", "value": provider["model"], "mergeStrategy": "replace"},
+            {"keyPath": "model_catalog_json", "value": self.provider_catalog_path(), "mergeStrategy": "replace"},
+            {"keyPath": f"model_providers.{provider_id}.name", "value": provider["name"], "mergeStrategy": "replace"},
+            {"keyPath": f"model_providers.{provider_id}.base_url", "value": provider["base_url"], "mergeStrategy": "replace"},
+            {"keyPath": f"model_providers.{provider_id}.env_key", "value": env_key, "mergeStrategy": "replace"},
+            {"keyPath": f"model_providers.{provider_id}.wire_api", "value": provider["wire_api"], "mergeStrategy": "replace"},
+            {"keyPath": f"model_providers.{provider_id}.requires_openai_auth", "value": False, "mergeStrategy": "replace"},
+        ]
+        self.backend("mobile").call("config/batchWrite", {"edits": edits, "reloadUserConfig": True})
+
+    def queue_provider_restart(self):
+        root = Path(__file__).resolve().parents[1]
+        state = Path.home() / ".codex" / "mobile-control" / "provider-activation.json"
+        try:
+            current = json.loads(state.read_text(encoding="utf-8"))
+            if current.get("phase") in ("waiting_for_idle", "restarting", "verifying"):
+                return
+        except (OSError, ValueError):
+            pass
+        command = [sys.executable, "-B", str(root / "server" / "restart_when_idle.py"),
+                   "--socket", self.paths["mobile"], "--status", str(state),
+                   "--check", str(root / "codex" / "checks" / "check_blocking_questions.py")]
+        subprocess.Popen(command, cwd=str(root), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+
+    def handle_provider_rpc(self, method, params, request_id):
+        try:
+            if method == "andri/providers/list":
+                rows = model_providers.public_list()
+                status_path = Path.home() / ".codex" / "mobile-control" / "provider-activation.json"
+                try:
+                    status = json.loads(status_path.read_text(encoding="utf-8"))
+                    phase = status.get("phase", "")
+                except (OSError, ValueError):
+                    phase = ""
+                result = {"providers": rows, "activation": phase}
+            elif method == "andri/providers/save":
+                row = model_providers.save(params)
+                self.activate_provider(row)
+                self.queue_provider_restart()
+                result = {"provider": row, "activation": "waiting_for_idle"}
+            elif method == "andri/providers/activate":
+                row = model_providers.get(params.get("id"))
+                if row is None:
+                    raise ValueError("找不到这个供应商配置。")
+                self.activate_provider(row)
+                self.queue_provider_restart()
+                result = {"provider": row, "activation": "waiting_for_idle"}
+            else:
+                raise ValueError("不支持的供应商操作。")
+            self.client.send({"id": request_id, "result": result})
+        except ValueError as error:
+            self.client.send({"id": request_id, "error": {"code": -32602, "message": str(error)}})
+        except (OSError, KeyError, TypeError, RuntimeError):
+            self.client.send({"id": request_id, "error": {"code": -32602,
+                              "message": "供应商配置未能保存；请检查服务器配置后重试。"}})
 
     def complete(self, future, request_id, backend, method, params=None):
         try:
@@ -394,6 +473,9 @@ class Session:
                 self.client.send({"id": message["id"], "result": self.presentation.overview(params)})
             except (ValueError, TypeError):
                 self.client.send({"id": message["id"], "error": {"code": -32602, "message": "管家查询参数无效。"}})
+        elif method.startswith("andri/providers/") and "id" in message:
+            threading.Thread(target=self.handle_provider_rpc,
+                             args=(method, params, message["id"]), daemon=True).start()
         elif method.startswith("andri/schedules/") and "id" in message:
             try:
                 if not self.monitor_runtime:

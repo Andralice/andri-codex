@@ -492,6 +492,9 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     internal var modelRoute by mutableStateOf("")
     internal var modelRouteBusy by mutableStateOf(false)
     internal var modelRouteMessage by mutableStateOf("")
+    internal var modelProviders by mutableStateOf<List<ModelProviderProfile>>(emptyList())
+    internal var modelProvidersBusy by mutableStateOf(false)
+    internal var modelProvidersMessage by mutableStateOf("")
 
     internal fun changeModelRoute(action: String) {
         val connection = client ?: run { modelRouteMessage = "请先连接服务器。"; return }
@@ -511,6 +514,66 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 modelRoute = ""
                 modelRouteMessage = "操作未确认：${failure.message ?: "连接失败"}。请重新连接后查询当前路线。"
             } finally { modelRouteBusy = false }
+        }
+    }
+
+    internal fun refreshModelProviders() {
+        val connection = client ?: run { modelProvidersMessage = "请先连接服务器。"; return }
+        if (modelProvidersBusy) return
+        modelProvidersBusy = true
+        modelProvidersMessage = ""
+        viewModelScope.launch {
+            try {
+                val (rows, activation) = connection.modelProviders()
+                requireCurrent(connection)
+                modelProviders = rows
+                modelProvidersMessage = when (activation) {
+                    "waiting_for_idle" -> "配置已保存，服务器正在等待当前任务结束后安全重启。"
+                    "restarting", "verifying" -> "服务器正在重启并检查模型配置。"
+                    "verified" -> "服务器已就绪，模型列表已更新。"
+                    "not_activated", "activation_failed", "verification_failed" -> "服务器未能完成自动重启；检查服务器状态后再试。"
+                    else -> if (rows.isEmpty()) "尚未添加自定义供应商。" else "已读取服务器上的供应商配置。"
+                }
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                modelProvidersMessage = failure.message ?: "读取供应商配置失败。"
+            } finally { modelProvidersBusy = false }
+        }
+    }
+
+    internal fun saveModelProvider(provider: ModelProviderProfile, apiKey: String) {
+        val connection = client ?: run { modelProvidersMessage = "请先连接服务器。"; return }
+        if (modelProvidersBusy) return
+        modelProvidersBusy = true
+        modelProvidersMessage = ""
+        viewModelScope.launch {
+            try {
+                connection.saveModelProvider(provider, apiKey)
+                requireCurrent(connection)
+                val (rows, _) = connection.modelProviders()
+                modelProviders = rows
+                modelProvidersMessage = "配置已保存。服务器会等当前任务结束后安全重启；密钥只保存在服务器。"
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                modelProvidersMessage = failure.message ?: "供应商配置保存失败。"
+            } finally { modelProvidersBusy = false }
+        }
+    }
+
+    internal fun activateModelProvider(id: String) {
+        val connection = client ?: run { modelProvidersMessage = "请先连接服务器。"; return }
+        if (modelProvidersBusy) return
+        modelProvidersBusy = true
+        modelProvidersMessage = ""
+        viewModelScope.launch {
+            try {
+                connection.activateModelProvider(id)
+                requireCurrent(connection)
+                modelProvidersMessage = "已切换供应商。服务器会等当前任务结束后安全重启。"
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                modelProvidersMessage = failure.message ?: "切换供应商失败。"
+            } finally { modelProvidersBusy = false }
         }
     }
 
@@ -901,7 +964,6 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     val activeThread: CodexThread? get() = threads.firstOrNull { it.id == activeId }
 
     init {
-        ConnectionDiagnostics.initialize(application)
         observeVideoDownloads()
         settings.all.forEach { (key, value) ->
             if (key.startsWith("thread.") && key.endsWith(".lastTaskStatus") && value is String) {
@@ -1132,9 +1194,6 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val token = recovery.begin(connectionTime(), automatic) ?: return
-        ConnectionDiagnostics.event("connection_attempt", JSONObject()
-            .put("automatic", automatic).put("generation", token).put("foreground", inForeground)
-            .put("serviceActive", ConnectionKeepAliveService.isActive()), ConnectionDiagnostics.networkSnapshot(getApplication()))
         if (!automatic) reconnectJob?.cancel()
         connecting = true
         synchronizationJob?.cancel()
@@ -1180,10 +1239,6 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 connected = true
                 connecting = false
                 recovery.connected(token, connectionTime())
-                ConnectionDiagnostics.event("connection_established", JSONObject()
-                    .put("diagnosticId", connection.diagnosticId).put("generation", token)
-                    .put("foreground", inForeground).put("serviceActive", ConnectionKeepAliveService.isActive()),
-                    ConnectionDiagnostics.networkSnapshot(getApplication()))
                 reconnectOnForeground = true
                 settings.edit().putBoolean("autoReconnect", true).apply()
                 status = "已通过 SSH 连接到 ${host.trim()}"
@@ -1196,11 +1251,6 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 if (client === connection && recovery.isCurrent(token)) {
                     ConnectionKeepAliveService.clear(connection)
                     recovery.failed(token, connectionTime())
-                    ConnectionDiagnostics.event("connection_attempt_failed", JSONObject()
-                        .put("diagnosticId", connection.diagnosticId).put("generation", token)
-                        .put("stage", connectionStage).put("foreground", inForeground)
-                        .put("errorType", e::class.java.simpleName).put("reason", connectionErrorCategory(e))
-                        .put("nextDelayMs", recovery.delayMillis(connectionTime())), ConnectionDiagnostics.networkSnapshot(getApplication()))
                     client = null
                     connected = false
                     error = if (!connectionFailureNeedsAttention(automatic, e)) ""
@@ -1401,11 +1451,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             retryConnection(
                 shouldRetry = { (inForeground || ConnectionKeepAliveService.isActive()) && reconnectOnForeground && !connected },
                 delayMillis = { recovery.delayMillis(connectionTime()).coerceAtLeast(2_000) },
-                onWaiting = { wait ->
-                    ConnectionDiagnostics.event("reconnect_wait", JSONObject().put("delayMs", wait)
-                        .put("foreground", inForeground).put("serviceActive", ConnectionKeepAliveService.isActive()))
-                    status = "连接中断，${wait / 1000} 秒后自动重连"
-                },
+                onWaiting = { wait -> status = "连接中断，${wait / 1000} 秒后自动重连" },
                 attempt = {
                     if (connectionJob?.isActive != true) {
                         connect(preserveUpdateState = true, automatic = true)
@@ -1418,9 +1464,6 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     /** Called on the main thread by the service, including after process recreation. */
     fun maintainBackgroundConnection(networkChanged: Boolean = false) {
-        if (networkChanged || connected && client?.isAlive() != true) ConnectionDiagnostics.event("maintenance_recovery", JSONObject()
-            .put("networkChanged", networkChanged).put("connected", connected).put("foreground", inForeground)
-            .put("connectionJobActive", connectionJob?.isActive == true), ConnectionDiagnostics.networkSnapshot(getApplication()))
         if (!reconnectOnForeground) return
         if (networkChanged || connected && client?.isAlive() != true) {
             reconnectJob?.cancel()
@@ -1437,7 +1480,6 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun disconnect() {
-        ConnectionDiagnostics.event("user_disconnect", JSONObject().put("connected", connected).put("foreground", inForeground))
         runningConversationRecovery.remember(running.keys.toList())
         resetActions()
         flushAllAgentDeltas()
@@ -2292,9 +2334,6 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onForeground() {
         inForeground = true
-        ConnectionDiagnostics.event("app_foreground", JSONObject().put("connected", connected)
-            .put("connecting", connecting).put("serviceActive", ConnectionKeepAliveService.isActive()),
-            ConnectionDiagnostics.networkSnapshot(getApplication()))
         runningConversationRecovery.remember(settings.getStringSet("sync.runningAtLeaveThreadIds", emptySet()).orEmpty().toList())
         foregroundStartedAt = System.nanoTime()
         foregroundGeneration++
@@ -2317,10 +2356,6 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         }
         val connection = client
         if (connected && (connection == null || !connection.isAlive())) {
-            ConnectionDiagnostics.event("connection_lost", JSONObject()
-                .put("diagnosticId", connection?.diagnosticId.orEmpty()).put("wasConnected", true)
-                .put("foreground", true).put("serviceActive", ConnectionKeepAliveService.isActive())
-                .put("reason", "connection_not_alive"), ConnectionDiagnostics.networkSnapshot(getApplication()))
             synchronizationJob?.cancel()
             synchronizing = false
             connection?.let {
@@ -2372,9 +2407,6 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onBackground() {
         inForeground = false
-        ConnectionDiagnostics.event("app_background", JSONObject().put("connected", connected)
-            .put("connecting", connecting).put("serviceActive", ConnectionKeepAliveService.isActive()),
-            ConnectionDiagnostics.networkSnapshot(getApplication()))
         val runningAtLeave = running.keys.toSet()
         settings.edit().putStringSet("sync.runningAtLeaveThreadIds", runningAtLeave).apply()
         runningConversationRecovery.remember(runningAtLeave)
@@ -3095,11 +3127,6 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun handleEvent(event: JSONObject) {
         if (event.has("localError")) {
-            ConnectionDiagnostics.event("connection_lost", JSONObject()
-                .put("diagnosticId", client?.diagnosticId.orEmpty()).put("wasConnected", connected)
-                .put("foreground", inForeground).put("serviceActive", ConnectionKeepAliveService.isActive())
-                .put("reason", connectionErrorCategory(IllegalStateException(event.text("localError")))),
-                ConnectionDiagnostics.networkSnapshot(getApplication()))
             runningConversationRecovery.remember(running.keys.toList())
             resetActions()
             flushAllAgentDeltas()

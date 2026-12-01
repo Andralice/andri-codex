@@ -39,11 +39,11 @@ internal fun FontSettingsButton() {
 @Composable
 internal fun FontSettingsDialog(onDismiss: () -> Unit) {
     val selection = LocalAppFontSelection.current
-    SettingsDetail(
+    AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("字体设置") },
         text = {
-            Column(Modifier.fillMaxWidth(),
+            Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("选择后立即生效，下次打开仍会保留。", style = MaterialTheme.typography.bodySmall)
                 Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {

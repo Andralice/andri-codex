@@ -28,6 +28,8 @@ data class CodexThread(
     val updatedAt: Long = 0L, val serverRole: String = ""
 )
 data class CodexModel(val id: String, val reasoningEfforts: List<String>)
+data class ModelProviderProfile(val id: String, val name: String, val baseUrl: String,
+    val wireApi: String, val model: String)
 data class ChatQuestion(val title: String, val options: List<String> = emptyList(),
     val descriptions: List<String> = emptyList(), val secret: Boolean = false)
 data class QueuedSubmission(val id: String, val clientUserMessageId: String, val text: String)
@@ -317,13 +319,6 @@ class SshCodexClient(
         val elapsed = (System.nanoTime() - connectionStartedAt) / 1_000_000
         android.util.Log.d("AndriConnection", "[$diagnosticId] $stage elapsed=${elapsed}ms")
         recordConnectionTiming(stage, elapsed)
-        ConnectionDiagnostics.event("connection_stage", JSONObject()
-            .put("diagnosticId", diagnosticId)
-            .put("stage", stage)
-            .put("elapsedMs", elapsed)
-            .put("sshConnected", session?.isConnected == true)
-            .put("channelConnected", channel?.isConnected == true)
-            .put("websocketOpen", websocket?.isOpen == true))
         onConnectionStage(stage)
     }
 
@@ -441,23 +436,11 @@ class SshCodexClient(
                 }
                 override fun onClose(code: Int, reason: String, remote: Boolean) {
                     val details = synchronized(stderr) { stderr.toString().trim().takeLast(800) }
-                    ConnectionDiagnostics.event("websocket_closed", JSONObject()
-                        .put("diagnosticId", diagnosticId)
-                        .put("code", code)
-                        .put("hasReason", reason.isNotBlank())
-                        .put("remote", remote)
-                        .put("stderrTailPresent", details.isNotBlank()))
                     disconnect(IllegalStateException(
                         "SSH/Codex 通道已关闭 (" + code + ") " + reason + if (details.isBlank()) "" else "\n" + details
                     ), report = true)
                 }
-                override fun onError(error: Exception) {
-                    ConnectionDiagnostics.event("websocket_error", JSONObject()
-                        .put("diagnosticId", diagnosticId)
-                        .put("errorType", error::class.java.simpleName)
-                        .put("reason", connectionErrorCategory(error)))
-                    disconnect(error, report = true)
-                }
+                override fun onError(error: Exception) { disconnect(error, report = true) }
             }
             websocket = ws
             ws.connectionLostTimeout = 30
@@ -492,6 +475,29 @@ class SshCodexClient(
         parseManagerOverview(request("andri/monitor/overview", JSONObject().put("limit", 40).apply {
             if (cursor.isNotBlank()) put(if (inboxSection in setOf("questions", "notifications")) inboxSection + "Cursor" else "cursor", cursor)
         }))
+
+    internal suspend fun modelProviders(): Pair<List<ModelProviderProfile>, String> {
+        val result = request("andri/providers/list", JSONObject())
+        val rows = result.optJSONArray("providers") ?: JSONArray()
+        val providers = (0 until rows.length()).mapNotNull { index ->
+            rows.optJSONObject(index)?.let { row ->
+                val id = row.text("id")
+                if (id.isBlank()) null else ModelProviderProfile(id, row.text("name"), row.text("base_url"),
+                    row.text("wire_api"), row.text("model"))
+            }
+        }
+        return providers to result.text("activation")
+    }
+
+    internal suspend fun saveModelProvider(provider: ModelProviderProfile, apiKey: String) {
+        request("andri/providers/save", JSONObject().put("id", provider.id).put("name", provider.name)
+            .put("baseUrl", provider.baseUrl).put("wireApi", provider.wireApi).put("model", provider.model)
+            .put("apiKey", apiKey))
+    }
+
+    internal suspend fun activateModelProvider(id: String) {
+        request("andri/providers/activate", JSONObject().put("id", id))
+    }
 
     internal suspend fun scheduledTasks(): List<ScheduledTask> =
         parseScheduledTasks(request("andri/schedules/list", JSONObject()))
@@ -1555,14 +1561,6 @@ class SshCodexClient(
 
     private fun disconnect(error: Exception, report: Boolean) {
         if (!closed.compareAndSet(false, true)) return
-        ConnectionDiagnostics.event("transport_closed", JSONObject()
-            .put("diagnosticId", diagnosticId)
-            .put("errorType", error::class.java.simpleName)
-            .put("reason", connectionErrorCategory(error))
-            .put("reportToViewModel", report)
-            .put("sshConnectedBeforeClose", session?.isConnected == true)
-            .put("channelConnectedBeforeClose", channel?.isConnected == true)
-            .put("websocketOpenBeforeClose", websocket?.isOpen == true))
         pending.values.forEach { it.completeExceptionally(error) }
         pending.clear()
         pendingSettings.values.forEach { it.completeExceptionally(error) }

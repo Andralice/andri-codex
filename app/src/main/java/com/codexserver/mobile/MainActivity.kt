@@ -147,17 +147,18 @@ import android.webkit.WebViewClient
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.text.method.LinkMovementMethod
-import android.text.style.ReplacementSpan
-import org.commonmark.node.Code
 import io.noties.markwon.AbstractMarkwonPlugin
 import io.noties.markwon.Markwon
 import io.noties.markwon.MarkwonConfiguration
-import io.noties.markwon.MarkwonSpansFactory
 import io.noties.markwon.core.MarkwonTheme
 import io.noties.markwon.linkify.LinkifyPlugin
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.ext.tables.TablePlugin
 import io.noties.markwon.ext.tasklist.TaskListPlugin
+import dev.chrisbanes.haze.HazeStyle
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.hazeChild
+import dev.chrisbanes.haze.haze
 import kotlin.math.roundToInt
 
 private val LightColors = lightColorScheme(
@@ -767,7 +768,8 @@ private fun ConnectionScreen(vm: MobileViewModel, connect: () -> Unit, importKey
         }
         if (vm.connecting) TextButton(vm::cancelConnection) { ActionLabel("close", "取消连接") }
         TextButton(vm::openHistory) { ActionLabel("history", "历史版本与恢复下载 · v" + BuildConfig.VERSION_NAME) }
-        SettingsEntry(vm)
+        BackgroundConnectionSettingsButton()
+        FontSettingsButton()
         MutedText("连接前验证服务器身份 · 中转密钥留在服务器")
         ErrorText(vm.error)
 
@@ -789,8 +791,14 @@ private fun ConnectionField(label: String, value: String, change: (String) -> Un
 
 @Composable
 private fun AppMenu(vm: MobileViewModel, thread: CodexThread? = null, openWorkspace: (() -> Unit)? = null) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     var expanded by remember { mutableStateOf(false) }
-    var settingsOpen by remember { mutableStateOf(false) }
+    var workspaceDialog by remember { mutableStateOf(false) }
+    var globalInstructionsDialog by remember { mutableStateOf(false) }
+    var backgroundConnectionDialog by remember { mutableStateOf(false) }
+    var modelRouteDialog by remember { mutableStateOf(false) }
+    var modelProvidersDialog by remember { mutableStateOf(false) }
+    var fontSettingsDialog by rememberSaveable { mutableStateOf(false) }
     var renameDialog by remember(thread?.id) { mutableStateOf(false) }
     var titleDraft by remember(thread?.id) { mutableStateOf(thread?.title.orEmpty()) }
     Box {
@@ -807,7 +815,20 @@ private fun AppMenu(vm: MobileViewModel, thread: CodexThread? = null, openWorksp
             if (openWorkspace != null) DropdownMenuItem(leadingIcon = { LineIcon("folder") }, text = { Text("工作区") },
                 onClick = { expanded = false; openWorkspace() })
             DropdownMenuItem(leadingIcon = { LineIcon("refresh") }, text = { Text("刷新") }, enabled = vm.connected && !vm.operationPending("刷新对话", null), onClick = { expanded = false; vm.refresh() })
-            DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("设置") }, onClick = { expanded = false; settingsOpen = true })
+            DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("工作区与权限") }, enabled = true, onClick = { expanded = false; workspaceDialog = true })
+            DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("后台连接设置") }, onClick = { expanded = false; backgroundConnectionDialog = true })
+            DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("模型网络路线") }, enabled = vm.connected, onClick = { expanded = false; modelRouteDialog = true; vm.changeModelRoute("status") })
+            DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("模型供应商") }, enabled = vm.connected,
+                onClick = { expanded = false; modelProvidersDialog = true; vm.refreshModelProviders() })
+            DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("字体设置") }, onClick = { expanded = false; fontSettingsDialog = true })
+            DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("任务通知设置") }, onClick = {
+                expanded = false
+                runCatching { context.startActivity(TaskNotifications.settingsIntent(context)) }
+                    .onFailure { vm.error = "无法打开通知设置，请在手机系统设置中开启 Andri 的通知和横幅提醒。" }
+            })
+            DropdownMenuItem(leadingIcon = { LineIcon("file") }, text = { Text("全局指令") }, onClick = { expanded = false; globalInstructionsDialog = true; if (vm.globalInstructionsDocument == null) vm.loadGlobalInstructions() })
+            DropdownMenuItem(leadingIcon = { LineIcon("download") }, text = { Text("检查更新 · v" + BuildConfig.VERSION_NAME) }, onClick = { expanded = false; vm.openUpdates() })
+            DropdownMenuItem(leadingIcon = { LineIcon("history") }, text = { Text("历史版本与恢复下载") }, onClick = { expanded = false; vm.openHistory() })
             DropdownMenuItem(leadingIcon = { LineIcon("close", color = MaterialTheme.colorScheme.error) },
                 text = { Text("断开服务器", color = MaterialTheme.colorScheme.error) }, enabled = true, onClick = { expanded = false; vm.disconnect() })
         }
@@ -830,7 +851,12 @@ private fun AppMenu(vm: MobileViewModel, thread: CodexThread? = null, openWorksp
         },
         dismissButton = { TextButton(onClick = { renameDialog = false }, enabled = true) { Text("取消") } }
     )
-    if (settingsOpen) SettingsHome(vm) { settingsOpen = false }
+    if (workspaceDialog) ExecutionSettingsDialog(vm) { workspaceDialog = false }
+    if (backgroundConnectionDialog) BackgroundConnectionSettingsDialog { backgroundConnectionDialog = false }
+    if (modelRouteDialog) ModelRouteDialog(vm) { modelRouteDialog = false }
+    if (modelProvidersDialog) ModelProvidersDialog(vm) { modelProvidersDialog = false }
+    if (fontSettingsDialog) FontSettingsDialog { fontSettingsDialog = false }
+    if (globalInstructionsDialog) GlobalInstructionsDialog(vm) { globalInstructionsDialog = false }
 }
 
 @Composable
@@ -1211,10 +1237,11 @@ private fun ContextAction(title: String, detail: String, onClick: () -> Unit) {
 @Composable
 private fun GlobalInstructionsDialog(vm: MobileViewModel, dismiss: () -> Unit) {
     val document = vm.globalInstructionsDocument
-    SettingsDetail(onDismissRequest = dismiss,
+    AlertDialog(onDismissRequest = dismiss, shape = RoundedCornerShape(28.dp),
+        containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp,
         title = { Text("全局指令") },
         text = {
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 MutedText("统一设置回答习惯和工作要求，适用于此服务器账号下的新对话。已有任务不会重启。")
                 if (vm.globalInstructionsBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 document?.let {
@@ -1253,10 +1280,11 @@ private fun ExecutionSettingsDialog(vm: MobileViewModel, dismiss: () -> Unit) {
     val active = vm.activeId
     val locked = active != null && (active in vm.running || active in vm.sending)
     LaunchedEffect(Unit) { vm.browseWorkspace(root) }
-    SettingsDetail(onDismissRequest = dismiss,
+    AlertDialog(onDismissRequest = dismiss, shape = RoundedCornerShape(16.dp),
+        containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp,
         title = { Text("工作区与权限") },
         text = {
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 MutedText(if (active == null) "新对话的默认设置" else "只应用到当前对话")
                 Text("项目归属：${projectNameForPath(path)}（根据所选工作区自动设置）",
                     fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
@@ -1780,6 +1808,7 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
     var focusComposer by rememberSaveable(thread.id) { mutableStateOf(messages.isEmpty()) }
     var composerHeight by remember { mutableStateOf(64.dp) }
     val density = LocalDensity.current
+    val hazeState = remember { HazeState() }
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = remember { FocusRequester() }
     val draft = vm.drafts[thread.id].orEmpty()
@@ -1905,23 +1934,8 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
         }
     }
     CompositionLocalProvider(LocalMessageNavigation provides swipeTarget.takeIf { isActive && sidebarState.isClosed }) {
-    Column(Modifier.fillMaxSize().pageNavigationSwipe(isActive && sidebarState.isClosed, swipeTarget)) {
-        Row(Modifier.padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { sidebarScope.launch { sidebarState.open() } },
-                modifier = Modifier.semantics { contentDescription = "打开对话侧栏" }) { LineIcon("sidebar") }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(thread.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    ConnectionIndicator(vm, thread.id, Modifier.size(24.dp))
-                    Text(vm.currentExecution.cwd.trimEnd('/').substringAfterLast('/').ifBlank { "/" },
-                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            IconButton(enterWorkspace, modifier = Modifier.semantics { contentDescription = "打开工作区" }) {
-                LineIcon("folder")
-            }
-            AppMenu(vm, thread, enterWorkspace)
-        }
+    Column(Modifier.fillMaxSize().haze(state = hazeState)
+        .pageNavigationSwipe(isActive && sidebarState.isClosed, swipeTarget)) {
         ErrorText(vm.error)
         val requestsForDialog = vm.requests.filterNot { request ->
             request.text("method") == "item/tool/requestUserInput" &&
@@ -1955,7 +1969,7 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,
-                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 20.dp, bottom = 20.dp),
+                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 68.dp, bottom = 20.dp),
                 verticalArrangement = Arrangement.Bottom) {
                 // reverseLayout places the first item at the physical bottom. Keep a real
                 // spacer here so the last message clears the floating composer.
@@ -1986,7 +2000,7 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
                                 Surface(Modifier.widthIn(max = maxWidth * 0.88f), color = Color(0xFFE6DCC8),
                                     shape = RoundedCornerShape(16.dp, 16.dp, 5.dp, 16.dp),
                                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)) {
-                                    Column(Modifier.padding(horizontal = 17.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Column(Modifier.padding(horizontal = 17.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         val base = thread.cwd.ifBlank { vm.cwd }
                                         val displayText = remember(line.text) { userMessageDisplayText(line.text) }
                                         val sources = remember(displayText, line.images, base) { userMessageImageSources(displayText, line.images, base) }
@@ -2018,6 +2032,32 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
                 }
                 item("historyHeader") {
                     if (!vm.historyCursors[thread.id].isNullOrBlank()) TextButton(vm::loadOlder, enabled = vm.connected && !vm.operationPending("加载历史")) { ActionLabel("arrow-up", "查看更早的消息", iconSize = 14.dp, fontSize = 12.sp) }
+                }
+            }
+            Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(68.dp).hazeChild(
+                state = hazeState,
+                style = HazeStyle(blurRadius = 18.dp,
+                    tints = emptyList(),
+                    backgroundColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f))
+            ), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp),
+                    modifier = Modifier.padding(horizontal = 68.dp)) {
+                    Text(thread.title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(vm.currentExecution.cwd.trimEnd('/').substringAfterLast('/').ifBlank { "/" },
+                        fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Surface(Modifier.align(Alignment.CenterStart).padding(start = 14.dp).size(48.dp),
+                    shape = CircleShape, color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), shadowElevation = 2.dp) {
+                    IconButton(onClick = { sidebarScope.launch { sidebarState.open() } },
+                        modifier = Modifier.semantics { contentDescription = "返回对话列表" }) { LineIcon("back") }
+                }
+                Surface(Modifier.align(Alignment.CenterEnd).padding(end = 14.dp).size(48.dp),
+                    shape = CircleShape, color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), shadowElevation = 2.dp) {
+                    AppMenu(vm, thread)
                 }
             }
             // Only the rounded surface receives input; there is no opaque rectangular footer.
@@ -4687,10 +4727,7 @@ private fun MarkdownMessage(value: String, onOpenLink: (String) -> Unit, selecta
                         .blockQuoteColor(Color(0xFFE3D5C7).toArgb())
                         .blockQuoteWidth(2)
                         .codeTextColor(codeFg.toArgb())
-                        .codeBackgroundColor(android.graphics.Color.TRANSPARENT)
-                }
-                override fun configureSpansFactory(builder: MarkwonSpansFactory.Builder) {
-                    builder.setFactory(Code::class.java) { _, _ -> RoundedInlineCodeSpan(codeBg.toArgb(), codeFg.toArgb()) }
+                        .codeBackgroundColor(codeBg.toArgb())
                 }
             })
             .build()
@@ -4720,35 +4757,6 @@ private fun MarkdownMessage(value: String, onOpenLink: (String) -> Unit, selecta
             markwon.setMarkdown(textView, filterGfmDisallowedHtml(repairCommonMarkdownSpacing(truncateChatText(visualizationPreviewLinks(value)))))
         }
     )
-}
-
-private class RoundedInlineCodeSpan(private val backgroundColor: Int, private val textColor: Int) : ReplacementSpan() {
-    private val horizontalPadding = 4f
-    private val verticalPadding = 2f
-
-    private fun codePaint(paint: android.graphics.Paint) = android.graphics.Paint(paint).apply {
-        typeface = android.graphics.Typeface.MONOSPACE
-        color = textColor
-    }
-
-    override fun getSize(paint: android.graphics.Paint, text: CharSequence, start: Int, end: Int,
-                         fontMetrics: android.graphics.Paint.FontMetricsInt?): Int =
-        (codePaint(paint).measureText(text, start, end) + horizontalPadding * 2).roundToInt()
-
-    override fun draw(canvas: Canvas, text: CharSequence, start: Int, end: Int, x: Float, top: Int,
-                      y: Int, bottom: Int, paint: android.graphics.Paint) {
-        val codePaint = codePaint(paint)
-        val width = codePaint.measureText(text, start, end)
-        val metrics = codePaint.fontMetrics
-        val rectTop = y + metrics.ascent - verticalPadding
-        val rectBottom = y + metrics.descent + verticalPadding
-        val bgPaint = android.graphics.Paint(paint).apply {
-            color = backgroundColor
-            style = android.graphics.Paint.Style.FILL
-        }
-        canvas.drawRoundRect(x, rectTop, x + width + horizontalPadding * 2, rectBottom, 5f, 5f, bgPaint)
-        canvas.drawText(text, start, end, x + horizontalPadding, y, codePaint)
-    }
 }
 
 /** Recover generated role labels that put whitespace before `**` and no separating space after it. */
@@ -4809,14 +4817,16 @@ private fun escapeDisallowedHtmlTags(value: String): String = disallowedGfmHtmlT
 @Composable
 private fun TimelineError(line: ChatLine) {
     var expanded by remember(line.id) { mutableStateOf(false) }
+    val errorAccent = MaterialTheme.colorScheme.error.copy(alpha = 0.76f)
+    val errorTint = MaterialTheme.colorScheme.error.copy(alpha = 0.09f)
     Column(horizontalAlignment = Alignment.Start, verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier.animateContentSize(tween(180))) {
         Surface(onClick = { expanded = !expanded }, color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(13.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)) {
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
             Row(Modifier.padding(horizontal = 12.dp).heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                Box(Modifier.size(20.dp).background(Color(0xFFF6E4DE), RoundedCornerShape(6.dp)),
-                    contentAlignment = Alignment.Center) { Text("!", color = MaterialTheme.colorScheme.error, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                Box(Modifier.size(20.dp).background(errorTint, RoundedCornerShape(6.dp)),
+                    contentAlignment = Alignment.Center) { Text("!", color = errorAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
                 Text(line.stage.ifBlank { "任务出现异常" }, Modifier.weight(1f), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(if (expanded) "⌃" else "⌄", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -4834,6 +4844,8 @@ private fun TimelineError(line: ChatLine) {
 private fun TimelineErrorGroup(line: ChatLine) {
     val errors = line.processItems
     var expanded by rememberSaveable(line.id) { mutableStateOf(false) }
+    val errorAccent = MaterialTheme.colorScheme.error.copy(alpha = 0.76f)
+    val errorTint = MaterialTheme.colorScheme.error.copy(alpha = 0.09f)
     Column(
         horizontalAlignment = Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -4843,7 +4855,7 @@ private fun TimelineErrorGroup(line: ChatLine) {
             onClick = { expanded = !expanded },
             color = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(13.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
         ) {
             Row(
                 Modifier.padding(horizontal = 12.dp).heightIn(min = 44.dp),
@@ -4851,10 +4863,10 @@ private fun TimelineErrorGroup(line: ChatLine) {
                 horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
                 Box(
-                    Modifier.size(20.dp).background(Color(0xFFF6E4DE), RoundedCornerShape(6.dp)),
+                    Modifier.size(20.dp).background(errorTint, RoundedCornerShape(6.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("!", color = MaterialTheme.colorScheme.error, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("!", color = errorAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
@@ -4883,16 +4895,16 @@ private fun TimelineErrorGroup(line: ChatLine) {
                     Surface(
                         color = MaterialTheme.colorScheme.surface,
                         shape = RoundedCornerShape(11.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.72f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                                Box(Modifier.size(16.dp).background(Color(0xFFF6E4DE), RoundedCornerShape(5.dp)),
+                                Box(Modifier.size(16.dp).background(errorTint, RoundedCornerShape(5.dp)),
                                     contentAlignment = Alignment.Center) {
-                                    Text("!", color = MaterialTheme.colorScheme.error, fontSize = 10.sp,
+                                    Text("!", color = errorAccent, fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold)
                                 }
                                 Text("第 ${index + 1} 条", fontSize = 11.sp,
@@ -5502,75 +5514,5 @@ private fun MonitorFollowupRecord(line: ChatLine, thread: CodexThread, vm: Mobil
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun SettingsEntry(vm: MobileViewModel) {
-    var open by remember { mutableStateOf(false) }
-    TextButton(onClick = { open = true }) { Text("设置") }
-    if (open) SettingsHome(vm) { open = false }
-}
-
-@Composable
-private fun SettingsHome(vm: MobileViewModel, dismiss: () -> Unit) {
-    var page by remember { mutableStateOf("") }
-    val context = androidx.compose.ui.platform.LocalContext.current
-    SettingsFrame(dismiss) {
-        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Color.White)) {
-            listOf(
-                "后台连接" to "管理后台保活、自动重连与连接诊断",
-                "服务器与 SSH" to "查看服务器、密钥与工作目录",
-                "任务通知" to "管理任务提醒和系统通知",
-                "字体设置" to "调整阅读字体与显示体验",
-                "模型网络路线" to "查看与切换模型网络路线",
-                "全局指令" to "管理默认工作约束",
-                "工作区与权限" to "管理工作区与权限",
-                "关于与更新" to "查看版本信息与更新记录"
-            ).forEach { (name, description) ->
-                Row(Modifier.fillMaxWidth().clickable {
-                    page = name
-                    if (name == "模型网络路线" && vm.connected) vm.changeModelRoute("status")
-                    if (name == "全局指令" && vm.globalInstructionsDocument == null) vm.loadGlobalInstructions()
-                }.heightIn(min = 70.dp).padding(horizontal = 18.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(name, fontSize = 15.sp, fontWeight = FontWeight.Normal, color = Color(0xFF111111))
-                        Text(description, fontSize = 12.sp, lineHeight = 17.sp, color = Color(0xFF8C8C8C))
-                    }
-                    Text("›", fontSize = 23.sp, fontWeight = FontWeight.Light, color = Color(0xFFB6B6B6))
-                }
-            }
-        }
-    }
-    val close = { page = "" }
-    when (page) {
-        "后台连接" -> BackgroundConnectionSettingsDialog(close)
-        "字体设置" -> FontSettingsDialog(close)
-        "模型网络路线" -> ModelRouteDialog(vm, close)
-        "全局指令" -> GlobalInstructionsDialog(vm, close)
-        "工作区与权限" -> ExecutionSettingsDialog(vm, close)
-        "服务器与 SSH" -> SettingsDetail(close, title = { Text("服务器与 SSH") }, text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("服务器地址：${vm.host}")
-                Text("端口：${vm.port}")
-                Text("用户名：${vm.username}")
-                Text("工作目录：${vm.cwd}")
-                Text(if (vm.privateKey.isBlank()) "SSH 私钥：未导入" else "SSH 私钥：已导入")
-                Text("要修改连接信息或更换私钥，请断开连接后在连接页面操作。", fontSize = 12.sp, color = Color.Gray)
-            }
-        }, confirmButton = {})
-        "任务通知" -> SettingsDetail(close, title = { Text("任务通知") }, text = {
-            Text("通知权限与横幅提醒在手机系统中管理。")
-        }, confirmButton = { TextButton(onClick = {
-            runCatching { context.startActivity(TaskNotifications.settingsIntent(context)) }
-                .onFailure { android.widget.Toast.makeText(context, "无法打开通知设置，请在手机系统设置中开启 Andri 的通知和横幅提醒。", android.widget.Toast.LENGTH_LONG).show() }
-        }) { Text("打开系统通知设置") } })
-        "关于与更新" -> SettingsDetail(close, title = { Text("关于与更新") }, text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("当前版本 ${BuildConfig.VERSION_NAME}")
-                Text("查看历史版本及恢复下载选项。", fontSize = 12.sp, color = Color.Gray)
-                TextButton(onClick = { close(); dismiss(); vm.openHistory() }) { Text("历史版本与恢复下载") }
-            }
-        }, confirmButton = { TextButton(onClick = { close(); dismiss(); vm.openUpdates() }) { Text("检查更新") } })
     }
 }

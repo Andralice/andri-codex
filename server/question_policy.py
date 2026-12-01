@@ -16,6 +16,8 @@ import struct
 import subprocess
 import tempfile
 
+from model_providers import load_environment, merge_catalog
+
 
 ASYNC_QUESTION_TOOLS = frozenset({"request_user_input_async", "send_user_message_async"})
 
@@ -42,7 +44,7 @@ def write_catalog(codex, output):
         [codex, "debug", "models", "--bundled"],
         check=True, capture_output=True, text=True, timeout=30,
     )
-    catalog = blocking_catalog(json.loads(installed.stdout))
+    catalog = merge_catalog(blocking_catalog(json.loads(installed.stdout)))
     output = Path(output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".question-catalog-", dir=output.parent)
@@ -184,6 +186,7 @@ def main():
         parser.error("--apply-socket and --run cannot be combined")
     catalog = write_catalog(args.codex, args.catalog)
     if args.run:
+        load_environment()
         overrides = []
         for edit in policy_edits(args.catalog):
             overrides.extend(["-c", edit["keyPath"] + "=" + json.dumps(edit["value"])])

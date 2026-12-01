@@ -31,8 +31,8 @@ android {
         applicationId = "com.codexserver.mobile"
         minSdk = 26
         targetSdk = 34
-        versionCode = 104
-        versionName = "0.1.103"
+        versionCode = 106
+        versionName = "0.1.105"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -88,6 +88,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
+    implementation("dev.chrisbanes.haze:haze:1.0.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.github.mwiede:jsch:0.2.21")
     implementation("org.java-websocket:Java-WebSocket:1.5.7")
