@@ -162,16 +162,16 @@ private val LightColors = lightColorScheme(
     secondary = Color(0xFF668064), onSecondary = Color.White,
     tertiary = Color(0xFFA8735D), onTertiary = Color.White,
     background = Color.White, onBackground = Color(0xFF302B25),
-    surface = Color.White, onSurface = Color(0xFF302B25),
-    surfaceVariant = Color(0xFFF7F8FA), onSurfaceVariant = Color(0xFF70685F),
-    primaryContainer = Color(0xFFF5F1EC), onPrimaryContainer = Color(0xFF55432E),
-    secondaryContainer = Color(0xFFF1F5F0), onSecondaryContainer = Color(0xFF3D5A3C),
+    surface = Color(0xFFFCFAF6), onSurface = Color(0xFF302B25),
+    surfaceVariant = Color(0xFFF7F4EE), onSurfaceVariant = Color(0xFF70685F),
+    primaryContainer = Color(0xFFEAD8C4), onPrimaryContainer = Color(0xFF55432E),
+    secondaryContainer = Color(0xFFE9EFE5), onSecondaryContainer = Color(0xFF3D5A3C),
     error = Color(0xFFAE5A45), onError = Color.White,
-    surfaceDim = Color(0xFFF2F3F5), surfaceBright = Color.White,
-    surfaceContainerLowest = Color.White, surfaceContainerLow = Color(0xFFFCFCFD),
-    surfaceContainer = Color(0xFFFAFAFB), surfaceContainerHigh = Color(0xFFF7F8FA),
-    surfaceContainerHighest = Color(0xFFF2F3F5), surfaceTint = Color.Transparent,
-    outline = Color(0xFFD9DDE2), outlineVariant = Color(0xFFE8EAED)
+    surfaceDim = Color(0xFFECE8DF), surfaceBright = Color(0xFFFCFAF6),
+    surfaceContainerLowest = Color(0xFFFCFAF6), surfaceContainerLow = Color(0xFFFAF8F3),
+    surfaceContainer = Color(0xFFF8F6F0), surfaceContainerHigh = Color(0xFFF5F2EB),
+    surfaceContainerHighest = Color(0xFFF0ECE3), surfaceTint = Color.Transparent,
+    outline = Color(0xFFE2DACA), outlineVariant = Color(0xFFE9E4D9)
 )
 
 class MainActivity : ComponentActivity() {
@@ -2003,7 +2003,7 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
                             "thought" -> TimelineOutput(line, vm, ::openChatLink)
                             "tool", "request" -> TimelineOutput(line, vm, ::openChatLink)
                             "user" -> BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-                                Surface(Modifier.widthIn(max = maxWidth * 0.88f), color = MaterialTheme.colorScheme.surfaceVariant,
+                                Surface(Modifier.widthIn(max = maxWidth * 0.88f), color = Color(0xFFE6DCC8),
                                     shape = RoundedCornerShape(16.dp, 16.dp, 5.dp, 16.dp),
                                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)) {
                                     Column(Modifier.padding(horizontal = 17.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2902,7 +2902,7 @@ private fun SideChatBubble(author: String, message: String, onOpenLink: (String)
     BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = if (isAssistant) Alignment.CenterStart else Alignment.CenterEnd) {
         Surface(if (isAssistant) Modifier.fillMaxWidth() else Modifier.widthIn(max = maxWidth * 0.88f),
             shape = RoundedCornerShape(16.dp, 16.dp, if (isAssistant) 16.dp else 5.dp, 16.dp),
-            color = if (isAssistant) Color.Transparent else MaterialTheme.colorScheme.surfaceVariant) {
+            color = if (isAssistant) Color.Transparent else Color(0xFFE6DCC8)) {
             Column(Modifier.padding(horizontal = if (isAssistant) 4.dp else 14.dp, vertical = 10.dp)) {
                 if (isAssistant) MarkdownMessage(message, onOpenLink = onOpenLink)
                 else SelectionContainer { Text(message, fontSize = 14.sp) }

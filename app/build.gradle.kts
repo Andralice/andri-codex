@@ -31,8 +31,8 @@ android {
         applicationId = "com.codexserver.mobile"
         minSdk = 26
         targetSdk = 34
-        versionCode = 103
-        versionName = "0.1.102"
+        versionCode = 104
+        versionName = "0.1.103"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
