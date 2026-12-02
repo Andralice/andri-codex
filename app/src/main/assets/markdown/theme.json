@@ -1,0 +1,20 @@
+{
+  "light": {
+    "page":"#FFFFFF", "surface":"#FCFAF6", "bubble":"#F2EEE7", "text":"#302B25",
+    "secondary":"#70685F", "muted":"#81786E", "rule":"#E2DACA", "stripe":"#F8F6F2",
+    "inlineBg":"#EEEDE9", "inlineText":"#675338", "codeBg":"#252727", "codeText":"#E7E6E1",
+    "codeRule":"#444746", "codeMuted":"#B4B8B2", "codeAction":"#343837",
+    "keyword":"#CCB3E9", "string":"#B4D2A4", "number":"#E5C38D", "title":"#A8CDE1",
+    "comment":"#A2ACA6", "deletion":"#F1ACA6", "mark":"#F4E8AF", "markText":"#453B22",
+    "failure":"#A84C3A", "focus":"#896B4D", "link":"#725637"
+  },
+  "dark": {
+    "page":"#1C1D1C", "surface":"#242624", "bubble":"#30322F", "text":"#E9E6DF",
+    "secondary":"#C3BCB1", "muted":"#ABA69B", "rule":"#474940", "stripe":"#272925",
+    "inlineBg":"#353731", "inlineText":"#E0CBA8", "codeBg":"#141716", "codeText":"#E7E6E1",
+    "codeRule":"#3B403C", "codeMuted":"#AFB8B0", "codeAction":"#2B302D",
+    "keyword":"#D2B8EE", "string":"#B9D9A8", "number":"#E9C890", "title":"#ACD2E7",
+    "comment":"#A5B1A8", "deletion":"#F3ADA7", "mark":"#5C5028", "markText":"#F4E7B3",
+    "failure":"#EDAA98", "focus":"#CDB18B", "link":"#DEC29B"
+  }
+}

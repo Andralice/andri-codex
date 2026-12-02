@@ -66,6 +66,11 @@ internal class VideoDownloadWorker(context: Context, params: WorkerParameters) :
         val key = request.getString("key")
         val mediaKey = request.getString("mediaKey")
         val settings = applicationContext.getSharedPreferences("connection", Context.MODE_PRIVATE)
+        val accountId = request.optString("accountId")
+        val profileId = request.optString("profileId")
+        if (accountId.isBlank() || profileId.isBlank() ||
+            settings.getString("accountId", "").orEmpty() != accountId ||
+            settings.getString("profileId", "").orEmpty() != profileId) return@withContext Result.failure()
         val checkpoints = applicationContext.getSharedPreferences(VIDEO_PROGRESS_PREFERENCES, Context.MODE_PRIVATE)
         val host = settings.getString("host", "").orEmpty()
         val port = settings.getString("port", "22")?.toIntOrNull() ?: 22
@@ -91,10 +96,14 @@ internal class VideoDownloadWorker(context: Context, params: WorkerParameters) :
         try {
             require(request.getString("server") == mediaServerIdentity(host, port, username)) { "服务器账户已切换，请重新发起下载" }
             report(progress.copy(stage = "正在准备下载"))
-            val secrets = SecureStore(applicationContext)
+            val secrets = SecureStore(applicationContext, "profile-$accountId-$profileId")
             val privateKey = secrets.get("privateKey")
             require(privateKey.isNotBlank()) { "SSH 登录信息不可用，请重新连接后重试" }
-            val client = SshCodexClient(host, port, username, privateKey, secrets.get("passphrase")) { }
+            val workspaceRoot = settings.getString("workspaceRoot", base).orEmpty()
+            activeWorkspaceRoot = workspaceRoot
+            val client = SshCodexClient(host, port, username, privateKey, secrets.get("passphrase"),
+                expectedHostKeyFingerprint = settings.getString("hostKeyFingerprint", "").orEmpty(),
+                workspaceRoot = workspaceRoot) { }
             // Dedicated SFTP authenticates independently; never start a model/app-server connection.
             val file = VideoDownloadFiles.cache(applicationContext, key, source, base, client, ::report)
             settings.edit().putString("media.cache.$mediaKey", file.absolutePath).apply()
@@ -185,6 +194,9 @@ internal object VideoDownloadScheduler {
         withContext(Dispatchers.IO) {
             enqueueLock.withLock {
                 val settings = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
+                val accountId = SecureStore(context, "auth").get("accountId")
+                val profileId = settings.getString("profileId", "").orEmpty()
+                if (accountId.isBlank() || profileId.isBlank()) return@withLock false
                 val server = mediaServerIdentity(settings.getString("host", "").orEmpty(),
                     settings.getString("port", "22")?.toIntOrNull() ?: 22, settings.getString("username", "").orEmpty())
                 val key = VideoDownloadFiles.key(server, base, media.source)
@@ -195,6 +207,7 @@ internal object VideoDownloadScheduler {
                 val request = File(directory, "request-${java.util.UUID.randomUUID()}.json")
                 val data = JSONObject().put("source", media.source).put("base", base).put("destination", destination.toString())
                     .put("gallery", gallery).put("key", key).put("mediaKey", media.key).put("server", server).put("label", media.label)
+                    .put("accountId", accountId).put("profileId", profileId)
                 FileOutputStream(request).use { output -> output.write(data.toString().toByteArray()); output.fd.sync() }
                 val work = OneTimeWorkRequestBuilder<VideoDownloadWorker>()
                     .setInputData(Data.Builder().putString("request", request.absolutePath).build())

@@ -3,7 +3,9 @@ package com.codexserver.mobile
 import java.nio.file.Paths
 
 internal const val CODEX_STORAGE_ROOT = "/mnt/codex-storage"
-internal val workspaceReadRoots = setOf(WORKSPACE_ROOT, CODEX_STORAGE_ROOT)
+@Volatile internal var activeWorkspaceRoot: String = WORKSPACE_ROOT
+internal val workspaceReadRoots: Set<String>
+    get() = setOf(activeWorkspaceRoot.trimEnd('/').ifBlank { "/" }, CODEX_STORAGE_ROOT)
 
 /** Shared by link routing and SFTP reads. SFTP callers must pass the server's realpath. */
 internal fun isReadableWorkspacePath(path: String): Boolean {

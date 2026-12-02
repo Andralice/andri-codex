@@ -55,7 +55,7 @@ class ExecutionRecordCheck {
             JSONObject("""{"id":"reason","type":"reasoning","summary":[],"content":["not a public summary"]}""")))
         assertTrue(foldCompletedProcessLines(lines, "turn", true).isEmpty())
         lines = applyChatNotification(lines, "item/reasoning/summaryTextDelta", params.put("delta", "正在核对结果。"))
-        assertEquals("正在核对结果。", foldCompletedProcessLines(lines, "turn", true).single().processItems.single().text)
+        assertEquals("正在核对结果。", foldCompletedProcessLines(lines, "turn", true).single().text)
     }
 
     @Test fun noOutputStepsHaveExplicitStatesWhileRealCommandsStillHaveDetails() {
@@ -107,8 +107,9 @@ class ExecutionRecordCheck {
         assertEquals(listOf(image, question, failed), visibleProcessItems(items))
         assertTrue(hasExecutionRecordBody(image))
         assertTrue(hasExecutionRecordBody(question))
-        val record = foldCompletedProcessLines(items, null, false).single()
-        assertEquals("failed", record.status)
-        assertEquals(listOf(image, question, failed), record.processItems)
+        val rows = foldCompletedProcessLines(items, null, false)
+        assertEquals(listOf(image, question), rows.take(2))
+        assertEquals("failed", rows.last().status)
+        assertEquals(listOf(failed), rows.last().processItems)
     }
 }

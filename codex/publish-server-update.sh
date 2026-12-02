@@ -4,13 +4,12 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ANDROID_HOME="${ANDROID_HOME:-/home/ubuntu/Android/Sdk}"
 export ANDROID_HOME ANDROID_SDK_ROOT="$ANDROID_HOME"
-APK_SIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
-if [[ ! -x "$APK_SIGNER" ]]; then
-  APK_SIGNER="$(find "$ANDROID_HOME/build-tools" -mindepth 2 -maxdepth 2 -type f -name apksigner -executable -print | sort -V | tail -n 1)"
-fi
+BUILD_TOOLS_DIR="${ANDROID_BUILD_TOOLS:-$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -V | tail -1)}"
+APK_SIGNER="$ANDROID_HOME/build-tools/$BUILD_TOOLS_DIR/apksigner"
 APK="$PROJECT_ROOT/app/build/outputs/apk/release/app-release.apk"
 METADATA="$PROJECT_ROOT/app/build/outputs/apk/release/output-metadata.json"
 RELEASE_ROOT="/home/ubuntu/codex/mobile-client/releases"
+SHARED_RELEASE_ROOT="${ANDRI_SHARED_RELEASE_ROOT:-/var/lib/andri-downloads/releases}"
 NOTES_INPUT="${1:-Server-built Andri Android update.}"
 if [[ "$NOTES_INPUT" == @* ]]; then
   NOTES_FILE="${NOTES_INPUT#@}"
@@ -68,7 +67,9 @@ manifest = {
 history_path = release_root / 'history.json'
 rows = json.loads(history_path.read_text())['releases'] if history_path.exists() else []
 if manifest_path.exists():
-    rows.append(json.loads(manifest_path.read_text()))
+    current_row = json.loads(manifest_path.read_text())
+    if not any(int(row['versionCode']) == int(current_row['versionCode']) for row in rows):
+        rows.append(current_row)
 rows.append(manifest)
 by_code = {}
 for row in rows:
@@ -91,4 +92,63 @@ manifest_stage.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '
 os.chmod(manifest_stage, 0o644)
 os.replace(manifest_stage, release_root / 'latest.json')
 print(f"Published {version} ({digest}) to the local update directory")
+PY
+
+if [[ ! -d "$SHARED_RELEASE_ROOT" || ! -w "$SHARED_RELEASE_ROOT" ]]; then
+  echo "Published to the legacy owner update directory. Shared member downloads will be enabled after creating $SHARED_RELEASE_ROOT." >&2
+  echo "One-time setup: sudo install -d -o ubuntu -g ubuntu -m 0755 /var/lib/andri-downloads /var/lib/andri-downloads/releases" >&2
+  exit 0
+fi
+
+python3 - "$RELEASE_ROOT" "$SHARED_RELEASE_ROOT" <<'PY'
+import hashlib, json, os, pathlib, shutil, sys
+source = pathlib.Path(sys.argv[1])
+target = pathlib.Path(sys.argv[2])
+latest = json.loads((source / "latest.json").read_text())
+source_apk = pathlib.Path(latest["apkPath"])
+digest = latest["sha256"]
+if hashlib.sha256(source_apk.read_bytes()).hexdigest() != digest:
+    raise SystemExit("Published APK checksum mismatch before shared copy")
+code = int(latest["versionCode"])
+manifest_path = target / "latest.json"
+history_path = target / "history.json"
+rows = json.loads(history_path.read_text())["releases"] if history_path.exists() else []
+if manifest_path.exists():
+    current = json.loads(manifest_path.read_text())
+    if int(current["versionCode"]) > code:
+        raise SystemExit("Shared channel already has a newer version")
+    if not any(int(row["versionCode"]) == int(current["versionCode"]) for row in rows):
+        rows.append(current)
+record_path = target / f"release-{code}.json"
+if record_path.exists():
+    rows.append(json.loads(record_path.read_text()))
+for row in rows:
+    if int(row["versionCode"]) == code and (row["sha256"] != digest or row["versionName"] != latest["versionName"]):
+        raise SystemExit("Conflicting shared release metadata")
+    if int(row["versionCode"]) > code:
+        raise SystemExit("Shared history already has a newer version")
+by_code = {}
+for row in rows:
+    row_code = int(row["versionCode"])
+    previous = by_code.get(row_code)
+    if previous and (previous["sha256"] != row["sha256"] or previous["versionName"] != row["versionName"]):
+        raise SystemExit("Conflicting shared historical metadata")
+    by_code.setdefault(row_code, row)
+apk_name = source_apk.name
+staged_apk = target / f".{apk_name}.{os.getpid()}.uploading"
+shutil.copyfile(source_apk, staged_apk)
+if hashlib.sha256(staged_apk.read_bytes()).hexdigest() != digest:
+    raise SystemExit("Shared APK checksum mismatch")
+os.chmod(staged_apk, 0o644)
+os.replace(staged_apk, target / apk_name)
+manifest = dict(latest, apkPath=str(target / apk_name))
+by_code[code] = manifest
+history = {"releases": sorted(by_code.values(), key=lambda row: int(row["versionCode"]), reverse=True)}
+# Publish the catalog and immutable record before exposing the new latest.
+for name, value in (("history.json", history), (f"release-{code}.json", manifest), ("latest.json", manifest)):
+    stage = target / f".{name}.{os.getpid()}.uploading"
+    stage.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+    os.chmod(stage, 0o644)
+    os.replace(stage, target / name)
+print(f"Shared in-app APK download published to {target / apk_name}")
 PY

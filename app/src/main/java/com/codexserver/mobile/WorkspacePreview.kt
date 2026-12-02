@@ -64,8 +64,8 @@ internal fun workspacePreviewTarget(value: String, base: String): WorkspacePrevi
 
 internal data class WorkspacePreviewText(val text: String, val truncated: Boolean)
 
-internal fun readWorkspacePreviewText(file: File): WorkspacePreviewText {
-    val limit = 192_000
+internal fun readWorkspacePreviewText(file: File, limit: Int = 192_000): WorkspacePreviewText {
+    require(limit in 1 until Int.MAX_VALUE)
     return file.reader(Charsets.UTF_8).use { reader ->
         val buffer = CharArray(limit + 1)
         var count = 0

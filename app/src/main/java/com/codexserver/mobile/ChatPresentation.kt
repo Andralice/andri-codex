@@ -20,6 +20,14 @@ internal fun nextStreamText(visible: String, target: String): String {
 internal fun chatBottomInset(composerHeight: Float, expanded: Boolean): Float =
     if (expanded) composerHeight + 18f + 24f else 56f + 18f + 24f
 
+/** Programmatic positioning and renderer remeasurement must not opt out of tail following. */
+internal fun chatReadingHistory(wasReading: Boolean, userDragging: Boolean, atBottom: Boolean, scrolling: Boolean): Boolean =
+    when {
+        userDragging && !atBottom -> true
+        !scrolling && atBottom -> false
+        else -> wasReading
+    }
+
 internal val ChatLine.isReasoningSummary: Boolean
     get() = role == "tool" && stage == "思考摘要"
 
@@ -246,60 +254,43 @@ internal fun groupChatErrors(lines: List<ChatLine>): List<ChatLine> {
     return result
 }
 
-/** One expanded answer per turn; preceding commentary, tools and in-thread questions share a folded record.
- * Older servers omit phase, so their last non-commentary message is the answer. */
+/** Group adjacent tool calls only. Commentary, questions and turn boundaries split groups. */
+@Suppress("UNUSED_PARAMETER")
 internal fun foldCompletedProcessLines(source: List<ChatLine>, activeTurnId: String?, threadRunning: Boolean): List<ChatLine> {
-    val lines = visibleProcessItems(source)
-    val turns = lines.withIndex().filter { it.value.turnId.isNotBlank() }.groupBy { it.value.turnId }
-    val answers = turns.mapValues { (_, rows) ->
-        val candidates = rows.filter { it.value.role == "assistant" &&
-            (it.value.text.isNotBlank() || it.value.images.isNotEmpty() || it.value.questions.isNotEmpty()) }
-        (candidates.lastOrNull { it.value.phase == "final_answer" }
-            ?: candidates.lastOrNull { it.value.phase != "commentary" })?.index
+    val result = mutableListOf<ChatLine>()
+    var tools = mutableListOf<ChatLine>()
+    fun flush() {
+        if (tools.isEmpty()) return
+        val items = tools.toList()
+        val first = items.first()
+        val progress = toolGroupProgress(items)
+        result += ChatLine(role = "thought", text = "", id = "tools:${first.turnId}:${first.id}",
+            turnId = first.turnId, stage = "工具步骤", status = when {
+                progress.running -> "inProgress"
+                progress.failed > 0 -> "failed"
+                items.any { it.status == "interrupted" } -> "interrupted"
+                else -> "completed"
+            }, processItems = items)
+        tools = mutableListOf()
     }
-    fun fold(index: Int, line: ChatLine): Boolean = line.turnId.isNotBlank() &&
-        (line.role == "tool" || isInlineUserInputRequest(line) ||
-            line.role == "assistant" && line.questions.isEmpty() && answers[line.turnId] != index)
-    val groups = lines.withIndex().filter { fold(it.index, it.value) }.groupBy { it.value.turnId }
-    val firstIndices = groups.mapValues { (_, rows) -> rows.first().index }
-    // Some server snapshots briefly report a running thread before the active turn
-    // ID has caught up with the streamed items. In that window, the latest recorded
-    // turn is the only safe candidate to show as active.
-    val activeProcessTurnId = activeTurnId?.takeIf { it in groups }
-        ?: if (threadRunning) groups.maxByOrNull { (_, rows) -> rows.last().index }?.key else null
-    return lines.mapIndexedNotNull { index, line ->
-        if (!fold(index, line)) line
-        else if (firstIndices[line.turnId] == index) ChatLine(
-            role = "thought", text = "", id = "thought:${line.turnId}", turnId = line.turnId,
-            stage = "执行记录", status = when {
-                threadRunning && line.turnId == activeProcessTurnId -> "inProgress"
-                else -> groups.getValue(line.turnId).map { it.value.status }
-                    .firstOrNull { it in setOf("failed", "interrupted", "declined") }
-                    ?: if (groups.getValue(line.turnId).any { isInlineUserInputRequest(it.value) && it.value.status == "pending" }) "pending"
-                    else "completed"
-            },
-            processItems = groups.getValue(line.turnId).map { it.value }
-        ) else null
+    visibleProcessItems(source).forEach { line ->
+        if (isToolStep(line)) {
+            if (tools.isNotEmpty() && tools.first().turnId != line.turnId) flush()
+            tools += line
+        } else {
+            flush()
+            result += line
+        }
     }
+    flush()
+    return result
 }
 
-/** Keep a live execution record at the reading edge when a newer message was queued.
- *
- * A queued submission is a newer user action, but it has not started a turn yet.
- * The live record is still the thing currently happening, so it belongs at the
- * reading edge until completion.
- */
+/** Retained for callers; display order now always matches the message order. */
+@Suppress("UNUSED_PARAMETER")
 internal fun placeActiveProcessAtReadingEdge(
     lines: List<ChatLine>, activeTurnId: String?, threadRunning: Boolean
-): List<ChatLine> {
-    if (!threadRunning) return lines
-    val index = lines.indexOfLast {
-        it.role == "thought" && it.status == "inProgress" &&
-            (activeTurnId.isNullOrBlank() || it.turnId == activeTurnId)
-    }
-    if (index < 0 || index == lines.lastIndex) return lines
-    return lines.toMutableList().apply { add(removeAt(index)) }
-}
+): List<ChatLine> = lines
 
 /** Called after folding: progress, streaming and interactive questions have no copy action. */
 internal fun assistantReplyCanCopy(line: ChatLine, activeTurnId: String?, threadRunning: Boolean): Boolean =
@@ -346,10 +337,10 @@ internal fun applyChatNotification(current: List<ChatLine>, method: String, para
             val item = params.optJSONObject("item") ?: return current
             val line = parseChatItem(item) ?: return current
             val existing = current.firstOrNull { it.id == line.id }
-            put(line.copy(streaming = line.role == "assistant" && method == "item/started",
+            put(retainChatItemDetails(line.copy(streaming = line.role == "assistant" && method == "item/started",
                 status = item.text("status").ifBlank { if (method == "item/started") "inProgress" else "completed" },
                 text = toolEventDisplayText(item, line, existing),
-                phase = line.phase.ifBlank { existing?.phase.orEmpty() }))
+                phase = line.phase.ifBlank { existing?.phase.orEmpty() }), existing))
         }
         "item/agentMessage/delta" -> {
             if (itemId.isBlank()) return current

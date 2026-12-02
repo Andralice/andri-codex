@@ -28,13 +28,14 @@ internal fun verifyUpdateApk(context: Context, file: File, info: UpdateInfo, all
     check(expected.isNotEmpty() && signatures(archive) == expected) { "更新包签名与已安装应用不一致" }
 }
 
-internal fun installUpdate(context: Context, file: File) {
+internal fun installUpdate(context: Context, file: File, beforeInstall: () -> Unit = {}) {
     if (!context.packageManager.canRequestPackageInstalls()) {
         context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
             Uri.parse("package:" + context.packageName)))
         return
     }
     val uri = FileProvider.getUriForFile(context, context.packageName + ".updates", file)
+    beforeInstall()
     context.startActivity(Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(uri, "application/vnd.android.package-archive")
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

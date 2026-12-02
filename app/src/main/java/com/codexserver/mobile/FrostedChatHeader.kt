@@ -1,8 +1,6 @@
 package com.codexserver.mobile
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -10,18 +8,30 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+
+internal val ChatHeaderFadeHeight = 40.dp
 
 /** Place beside the scrolling haze source, never inside it. */
 @Composable
@@ -35,27 +45,55 @@ internal fun FrostedChatHeader(
     onOpenApprovals: () -> Unit = {},
     actions: @Composable () -> Unit
 ) {
-    val background = MaterialTheme.colorScheme.background
+    val background = ChatPalette.page
     val foreground = MaterialTheme.colorScheme.onBackground
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
-    Box(modifier.fillMaxWidth()) {
-        FrostedBackdrop(state, background, Modifier.matchParentSize())
-        Column(Modifier.fillMaxWidth()) {
+    var headerTopPx by remember { mutableFloatStateOf(0f) }
+    var titleBottomPx by remember { mutableFloatStateOf(Float.NaN) }
+    Box(modifier.fillMaxWidth().onGloballyPositioned {
+        headerTopPx = it.positionInRoot().y
+    }) {
+        Box(Modifier.matchParentSize()
+            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+            .drawWithCache {
+                // Anchor the transition to the actual title, including font scaling/insets.
+                // The project subtitle participates in the fade instead of sitting on a solid slab.
+                val fadeStart = (if (titleBottomPx.isFinite()) titleBottomPx - headerTopPx
+                    else size.height - ChatHeaderFadeHeight.toPx()).coerceIn(0f, size.height - 1f)
+                val stops = arrayOf(0f to 1f, .2f to .9f, .4f to .65f,
+                    .6f to .35f, .8f to .1f, 1f to 0f)
+                val surface = Brush.verticalGradient(
+                    *stops.map { (position, alpha) -> position to background.copy(alpha = alpha) }.toTypedArray(),
+                    startY = fadeStart, endY = size.height)
+                val mask = Brush.verticalGradient(
+                    *stops.map { (position, alpha) -> position to Color.White.copy(alpha = alpha) }.toTypedArray(),
+                    startY = fadeStart, endY = size.height)
+                onDrawWithContent {
+                    drawContent()
+                    drawRect(surface)
+                    // Fade the blur and its fallback too, so neither leaves a bottom seam.
+                    drawRect(mask, blendMode = BlendMode.DstIn)
+                }
+            }) {
+            FrostedBackdrop(state, background, Modifier.matchParentSize())
+        }
+        Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars.only(WindowInsetsSides.Top))) {
             Box(Modifier.fillMaxWidth().heightIn(min = 60.dp)) {
                 Column(Modifier.align(Alignment.Center).fillMaxWidth()
                     .padding(horizontal = 64.dp, vertical = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(title, fontFamily = FontFamily.Serif, fontWeight = FontWeight.Normal,
-                        fontSize = 16.sp, lineHeight = 21.sp, color = foreground,
+                    Text(title, modifier = Modifier.onGloballyPositioned {
+                        titleBottomPx = it.positionInRoot().y + it.size.height
+                    }, fontFamily = rememberChatTitleFamily(), fontWeight = FontWeight.Normal,
+                        fontSize = 18.sp, lineHeight = 24.sp, color = foreground,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(project, fontSize = 11.sp, lineHeight = 15.sp, color = secondary,
+                    Text(project, fontSize = 12.sp, lineHeight = 16.sp, color = ChatPalette.muted,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Box(Modifier.align(Alignment.CenterStart).padding(start = 10.dp).size(44.dp),
                     contentAlignment = Alignment.Center) {
-                    Box(Modifier.size(36.dp).clip(CircleShape).background(background.copy(alpha = 0.7f)))
-                    IconButton(onClick = onBack, modifier = Modifier.size(44.dp)) {
+                    IconButton(onClick = onBack, modifier = Modifier.size(44.dp).chatPressFeedback()) {
                         Icon(painterResource(R.drawable.ic_material_arrow_back), contentDescription = "返回对话列表",
                             modifier = Modifier.size(20.dp), tint = secondary)
                     }
@@ -63,7 +101,6 @@ internal fun FrostedChatHeader(
                 // Only the decorative circle is clipped; the action and badge are siblings.
                 Box(Modifier.align(Alignment.CenterEnd).padding(end = 10.dp).size(44.dp),
                     contentAlignment = Alignment.Center) {
-                    Box(Modifier.size(36.dp).clip(CircleShape).background(background.copy(alpha = 0.7f)))
                     actions()
                 }
             }
@@ -80,6 +117,7 @@ internal fun FrostedChatHeader(
                     }
                 }
             }
+            Spacer(Modifier.height(ChatHeaderFadeHeight))
         }
     }
 }
@@ -88,7 +126,7 @@ internal fun FrostedChatHeader(
 @Composable
 internal fun PendingRequestMenuButton(requestCount: Int, onClick: () -> Unit, content: @Composable () -> Unit) {
     Box(Modifier.size(44.dp)) {
-        IconButton(onClick = onClick, modifier = Modifier.matchParentSize().semantics {
+        IconButton(onClick = onClick, modifier = Modifier.matchParentSize().chatPressFeedback().semantics {
             contentDescription = "更多选项"
             if (requestCount > 0) stateDescription = "$requestCount 项待处理问答与审批"
         }, content = content)

@@ -86,15 +86,16 @@ class MobileUiPolicyCheck {
 
     @Test fun activeExecutionDetailsFoldWithoutHidingAnswerOrApproval() {
         val tools = listOf(ChatLine("tool", "output", "cmd", "active", stage = "命令执行", status = "inProgress"),
-            ChatLine("tool", "plan", "plan", "active", stage = "执行计划"))
+            ChatLine("tool", "plan", "plan", "active", stage = "执行计划", toolType = "plan"))
         val question = ChatLine("request", "approve?", "request", "active", status = "pending")
         val answer = ChatLine("assistant", "answer", "answer", "active")
         val rows = foldCompletedProcessLines(tools + question + answer, "active", true)
-        assertEquals(listOf("thought", "request", "assistant"), rows.map { it.role })
-        assertEquals(tools, rows.first().processItems)
+        assertEquals(listOf("thought", "tool", "request", "assistant"), rows.map { it.role })
+        assertEquals(listOf(tools.first()), rows.first().processItems)
+        assertEquals(tools[1], rows[1])
         assertEquals("inProgress", rows.first().status)
-        assertEquals(question, rows[1])
-        val done = foldCompletedProcessLines(tools + answer, null, false)
+        assertEquals(question, rows[2])
+        val done = foldCompletedProcessLines(tools.map { it.copy(status = "completed") } + answer, null, false)
         assertEquals("completed", done.first().status)
         assertEquals(answer, done.last())
     }

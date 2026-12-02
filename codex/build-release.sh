@@ -4,17 +4,15 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ANDROID_HOME="${ANDROID_HOME:-/home/ubuntu/Android/Sdk}"
 export ANDROID_HOME ANDROID_SDK_ROOT="$ANDROID_HOME"
-APK_SIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
-if [[ ! -x "$APK_SIGNER" ]]; then
-  APK_SIGNER="$(find "$ANDROID_HOME/build-tools" -mindepth 2 -maxdepth 2 -type f -name apksigner -executable -print | sort -V | tail -n 1)"
-fi
+BUILD_TOOLS_DIR="${ANDROID_BUILD_TOOLS:-$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -V | tail -1)}"
+APK_SIGNER="$ANDROID_HOME/build-tools/$BUILD_TOOLS_DIR/apksigner"
 APK="$PROJECT_ROOT/app/build/outputs/apk/release/app-release.apk"
 METADATA="$PROJECT_ROOT/app/build/outputs/apk/release/output-metadata.json"
 OUT_DIR="${ANDRI_RELEASE_OUT_DIR:-$PROJECT_ROOT/codex}"
 RELEASE_NOTES_FILE="${1:-}"
 
 cd "$PROJECT_ROOT"
-./gradlew assembleRelease :app:exportCheckClasspath --no-daemon --max-workers=1
+./gradlew assembleRelease :app:exportCheckClasspath --no-daemon
 python3 "$PROJECT_ROOT/codex/checks/regex_icu_check.py"
 test -x "$APK_SIGNER"
 test -f "$APK"

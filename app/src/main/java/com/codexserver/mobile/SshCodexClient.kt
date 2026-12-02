@@ -3,6 +3,9 @@ package com.codexserver.mobile
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
+import com.jcraft.jsch.HostKeyRepository
+import com.jcraft.jsch.HostKey
+import com.jcraft.jsch.UserInfo
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -25,7 +28,8 @@ import android.util.Base64
 data class CodexThread(
     val id: String, val title: String, val model: String = "",
     val running: Boolean = false, val turnId: String = "", val cwd: String = "",
-    val updatedAt: Long = 0L, val serverRole: String = ""
+    val updatedAt: Long = 0L, val serverRole: String = "",
+    val titleIsFallback: Boolean = false
 )
 data class CodexModel(val id: String, val reasoningEfforts: List<String>)
 data class ModelProviderProfile(val id: String, val name: String, val baseUrl: String,
@@ -79,11 +83,31 @@ internal fun userInput(prompt: String, imageDataUrl: String?): JSONArray =
 internal fun filterThreads(rows: List<CodexThread>, runningIds: Set<String>, query: String, onlyRunning: Boolean): List<CodexThread> =
     rows.filter { (!onlyRunning || it.id in runningIds) &&
         (query.isBlank() || it.title.contains(query.trim(), ignoreCase = true) || it.model.contains(query.trim(), ignoreCase = true)) }
-internal fun projectNameForPath(path: String): String {
-    val root = WORKSPACE_ROOT.trimEnd('/')
+internal fun projectNameForPath(path: String, workspaceRoot: String = WORKSPACE_ROOT): String {
+    val root = workspaceRoot.trimEnd('/')
     val normalized = path.trimEnd('/')
     if (normalized == root || !normalized.startsWith("$root/")) return "未指定项目"
     return normalized.removePrefix("$root/").substringBefore('/').ifBlank { "未指定项目" }
+}
+
+private fun fingerprintRepository(expectedFingerprint: String): HostKeyRepository {
+    val expected = expectedFingerprint.trim()
+    require(Regex("SHA256:[A-Za-z0-9+/=_-]{20,100}").matches(expected)) { "服务器主机密钥指纹无效" }
+    return object : HostKeyRepository {
+        override fun check(host: String?, key: ByteArray?): Int {
+            if (key == null) return HostKeyRepository.CHANGED
+            val actual = "SHA256:" + java.util.Base64.getEncoder().withoutPadding()
+                .encodeToString(MessageDigest.getInstance("SHA-256").digest(key))
+            return if (MessageDigest.isEqual(actual.toByteArray(Charsets.US_ASCII), expected.toByteArray(Charsets.US_ASCII)))
+                HostKeyRepository.OK else HostKeyRepository.CHANGED
+        }
+        override fun add(hostkey: HostKey?, ui: UserInfo?) = Unit
+        override fun remove(host: String?, type: String?) = Unit
+        override fun remove(host: String?, type: String?, key: ByteArray?) = Unit
+        override fun getHostKey(): Array<HostKey> = emptyArray()
+        override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
+        override fun getKnownHostsRepositoryID(): String? = null
+    }
 }
 data class UpdateInfo(
     val versionCode: Int,
@@ -94,7 +118,7 @@ data class UpdateInfo(
     val sizeBytes: Long
 )
 
-internal fun parseUpdateInfo(value: JSONObject): UpdateInfo {
+internal fun parseUpdateInfo(value: JSONObject, releaseRoot: String = SshCodexClient.RELEASE_ROOT): UpdateInfo {
     val versionCode = value.getInt("versionCode")
     val versionName = value.getString("versionName")
     val apkPath = value.getString("apkPath")
@@ -103,8 +127,8 @@ internal fun parseUpdateInfo(value: JSONObject): UpdateInfo {
     check(versionCode > 0) { "更新版本号无效" }
     check(versionName.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+([.-][A-Za-z0-9]+)?"))) { "更新版本名无效" }
     check(sha256.matches(Regex("[0-9a-f]{64}"))) { "更新包校验值无效" }
-    check(apkPath.startsWith(SshCodexClient.RELEASE_ROOT) &&
-        apkPath.substring(SshCodexClient.RELEASE_ROOT.length).matches(Regex("[A-Za-z0-9._-]+\\.apk"))) {
+    check(apkPath.startsWith(releaseRoot) &&
+        apkPath.substring(releaseRoot.length).matches(Regex("[A-Za-z0-9._-]+\\.apk"))) {
         "更新包路径不在受信任发布目录内"
     }
     check(sizeBytes in 1..SshCodexClient.MAX_UPDATE_BYTES) { "更新包大小无效" }
@@ -118,15 +142,16 @@ internal fun parseThread(row: JSONObject, model: String = ""): CodexThread {
     val turns = row.optJSONArray("turns") ?: JSONArray()
     val active = (0 until turns.length()).mapNotNull { turns.optJSONObject(it) }
         .lastOrNull { it.text("status") == "inProgress" }
-    val title = row.text("name").ifBlank { row.text("title") }
-        .ifBlank { threadPreviewTitle(row.opt("preview")) }
+    val name = row.text("name").ifBlank { row.text("title") }
+    val title = name.ifBlank { threadPreviewTitle(row.opt("preview")) }
     return CodexThread(
         row.text("id"),
         title.ifBlank { "新对话" }.take(120),
         model,
         row.optJSONObject("status")?.text("type") == "active" || active != null,
         active?.text("id").orEmpty(), row.text("cwd"),
-        threadTimestamp(row.opt("updatedAt") ?: row.opt("updated_at")), row.text("andriRole")
+        threadTimestamp(row.opt("updatedAt") ?: row.opt("updated_at")), row.text("andriRole"),
+        titleIsFallback = name.isBlank()
     )
 }
 
@@ -266,6 +291,9 @@ internal fun parseMessages(thread: JSONObject): List<ChatLine> {
 class SshCodexClient(
     private val host: String, private val port: Int, private val username: String,
     private val privateKey: String, private val passphrase: String,
+    private val expectedHostKeyFingerprint: String = "",
+    private val workspaceRoot: String = WORKSPACE_ROOT,
+    private val forcePrivateCodexHome: Boolean = false,
     private val onConnectionStage: (String) -> Unit = {},
     onServerMessage: (JSONObject) -> Unit
 ) {
@@ -319,6 +347,13 @@ class SshCodexClient(
         val elapsed = (System.nanoTime() - connectionStartedAt) / 1_000_000
         android.util.Log.d("AndriConnection", "[$diagnosticId] $stage elapsed=${elapsed}ms")
         recordConnectionTiming(stage, elapsed)
+        ConnectionDiagnostics.event("connection_stage", JSONObject()
+            .put("diagnosticId", diagnosticId)
+            .put("stage", stage)
+            .put("elapsedMs", elapsed)
+            .put("sshConnected", session?.isConnected == true)
+            .put("channelConnected", channel?.isConnected == true)
+            .put("websocketOpen", websocket?.isOpen == true))
         onConnectionStage(stage)
     }
 
@@ -348,10 +383,7 @@ class SshCodexClient(
             // Use the same Ed25519 implementation on Android and in the JVM integration check.
             JSch.setConfig("ssh-ed25519", "com.jcraft.jsch.bc.SignatureEd25519")
             JSch.setConfig("keypairgen.eddsa", "com.jcraft.jsch.bc.KeyPairGenEdDSA")
-            val knownHost = if (port == 22) host else "[" + host + "]:" + port
-            jsch.setKnownHosts(ByteArrayInputStream(
-                (knownHost + " ssh-ed25519 " + pinnedHostKey() + "\n").toByteArray(Charsets.UTF_8)
-            ))
+            jsch.hostKeyRepository = fingerprintRepository(expectedHostKeyFingerprint)
             jsch.addIdentity(
                 "codex-mobile", privateKey.toByteArray(Charsets.UTF_8), null,
                 passphrase.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
@@ -382,7 +414,18 @@ class SshCodexClient(
         try {
             connectSshOnly()
             val exec = (session!!.openChannel("exec") as ChannelExec).apply {
-                setCommand("bash -lc 'codex app-server proxy --sock /home/ubuntu/.codex/mobile-control/app-server.sock'")
+                val launchCommand = if (forcePrivateCodexHome) {
+                    "bash -lc 'member_home=\$(getent passwd \"\$(id -u)\" | cut -d: -f6); " +
+                        "test -n \"\$member_home\" || exit 70; " +
+                        "export HOME=\"\$member_home\" CODEX_HOME=\"\$member_home/.codex\"; " +
+                        "unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME; " +
+                        "mkdir -p \"\$CODEX_HOME/mobile-control\" && " +
+                        "exec codex app-server proxy --sock \"\$CODEX_HOME/mobile-control/app-server.sock\"'"
+                } else {
+                    "bash -lc 'mkdir -p \"\$HOME/.codex/mobile-control\" && " +
+                        "codex app-server proxy --sock \"\$HOME/.codex/mobile-control/app-server.sock\"'"
+                }
+                setCommand(launchCommand)
             }
             channel = exec
             val input = exec.inputStream
@@ -436,11 +479,23 @@ class SshCodexClient(
                 }
                 override fun onClose(code: Int, reason: String, remote: Boolean) {
                     val details = synchronized(stderr) { stderr.toString().trim().takeLast(800) }
+                    ConnectionDiagnostics.event("websocket_closed", JSONObject()
+                        .put("diagnosticId", diagnosticId)
+                        .put("code", code)
+                        .put("hasReason", reason.isNotBlank())
+                        .put("remote", remote)
+                        .put("stderrTailPresent", details.isNotBlank()))
                     disconnect(IllegalStateException(
                         "SSH/Codex 通道已关闭 (" + code + ") " + reason + if (details.isBlank()) "" else "\n" + details
                     ), report = true)
                 }
-                override fun onError(error: Exception) { disconnect(error, report = true) }
+                override fun onError(error: Exception) {
+                    ConnectionDiagnostics.event("websocket_error", JSONObject()
+                        .put("diagnosticId", diagnosticId)
+                        .put("errorType", error::class.java.simpleName)
+                        .put("reason", connectionErrorCategory(error)))
+                    disconnect(error, report = true)
+                }
             }
             websocket = ws
             ws.connectionLostTimeout = 30
@@ -476,6 +531,19 @@ class SshCodexClient(
             if (cursor.isNotBlank()) put(if (inboxSection in setOf("questions", "notifications")) inboxSection + "Cursor" else "cursor", cursor)
         }))
 
+    internal suspend fun scheduledTasks(): List<ScheduledTask> =
+        parseScheduledTasks(request("andri/schedules/list", JSONObject()))
+
+    internal suspend fun createScheduledTask(threadId: String, prompt: String, runAt: Long,
+        timezone: String, repeatDaily: Boolean, title: String) {
+        request("andri/schedules/create", JSONObject().put("threadId", threadId).put("prompt", prompt)
+            .put("runAt", runAt).put("timezone", timezone).put("repeatDaily", repeatDaily).put("title", title))
+    }
+
+    internal suspend fun cancelScheduledTask(id: String) {
+        request("andri/schedules/cancel", JSONObject().put("id", id))
+    }
+
     internal suspend fun modelProviders(): Pair<List<ModelProviderProfile>, String> {
         val result = request("andri/providers/list", JSONObject())
         val rows = result.optJSONArray("providers") ?: JSONArray()
@@ -497,19 +565,6 @@ class SshCodexClient(
 
     internal suspend fun activateModelProvider(id: String) {
         request("andri/providers/activate", JSONObject().put("id", id))
-    }
-
-    internal suspend fun scheduledTasks(): List<ScheduledTask> =
-        parseScheduledTasks(request("andri/schedules/list", JSONObject()))
-
-    internal suspend fun createScheduledTask(threadId: String, prompt: String, runAt: Long,
-        timezone: String, repeatDaily: Boolean, title: String) {
-        request("andri/schedules/create", JSONObject().put("threadId", threadId).put("prompt", prompt)
-            .put("runAt", runAt).put("timezone", timezone).put("repeatDaily", repeatDaily).put("title", title))
-    }
-
-    internal suspend fun cancelScheduledTask(id: String) {
-        request("andri/schedules/cancel", JSONObject().put("id", id))
     }
 
     suspend fun listThreads(firstPageOnly: Boolean = false): List<CodexThread> {
@@ -907,30 +962,70 @@ class SshCodexClient(
         bytes.toString(Charsets.UTF_8)
     }
 
-    suspend fun readUpdateInfo(path: String): UpdateInfo = withContext(Dispatchers.IO) {
+    private fun releaseRoots(sftp: ChannelSftp): List<String> = listOf(
+        RELEASE_ROOT.trimEnd('/'),
+        sftp.realpath(".").trimEnd('/') + LEGACY_RELEASE_ROOT.trimEnd('/')
+    ).distinct()
+
+    suspend fun readUpdateInfo(path: String = "latest.json"): UpdateInfo? = withContext(Dispatchers.IO) {
         val sftp = openSftp()
         sftp.connect(15_000)
         try {
-            val info = parseUpdateInfo(JSONObject(readReleaseJson(sftp, path)))
-            check(sftp.stat(info.apkPath).size == info.sizeBytes) { "更新包大小与清单不一致" }
-            info
+            val manifestName = path.substringAfterLast('/')
+            require(manifestName.matches(Regex("[A-Za-z0-9._-]+\\.json"))) { "更新清单文件名无效" }
+            for (root in releaseRoots(sftp)) {
+                val targetRoot = try { sftp.realpath(root) }
+                    catch (failure: com.jcraft.jsch.SftpException) {
+                        if (failure.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) continue
+                        throw failure
+                    }
+                check(targetRoot == root) { "发布目录路径校验失败" }
+                val manifest = try { readReleaseJson(sftp, targetRoot + "/" + manifestName) }
+                    catch (failure: com.jcraft.jsch.SftpException) {
+                        if (failure.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) continue
+                        throw failure
+                    }
+                val info = parseUpdateInfo(JSONObject(manifest), targetRoot + "/")
+                check(sftp.stat(info.apkPath).size == info.sizeBytes) { "更新包大小与清单不一致" }
+                return@withContext info
+                }
+            null
         } finally { sftp.disconnect() }
     }
 
     suspend fun readReleaseHistory(): List<UpdateInfo> = withContext(Dispatchers.IO) {
         val sftp = openSftp()
         sftp.connect(15_000)
-        try { parseReleaseHistory(JSONObject(readReleaseJson(sftp, RELEASE_ROOT + "history.json"))) }
+        try {
+            for (root in releaseRoots(sftp)) {
+                val targetRoot = try { sftp.realpath(root) }
+                    catch (failure: com.jcraft.jsch.SftpException) {
+                        if (failure.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) continue
+                        throw failure
+                    }
+                check(targetRoot == root) { "发布目录路径校验失败" }
+                val history = try { readReleaseJson(sftp, targetRoot + "/history.json") }
+                    catch (failure: com.jcraft.jsch.SftpException) {
+                        if (failure.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) continue
+                        throw failure
+                    }
+                return@withContext parseReleaseHistory(JSONObject(history), targetRoot + "/")
+                }
+            emptyList()
+        }
         finally { sftp.disconnect() }
     }
 
     suspend fun downloadUpdate(info: UpdateInfo, output: OutputStream, onBytes: (Long) -> Unit = {}) = withContext(Dispatchers.IO) {
-        check(info.apkPath.startsWith(RELEASE_ROOT) && info.apkPath.substring(RELEASE_ROOT.length).matches(Regex("[A-Za-z0-9._-]+\\.apk"))) {
-            "更新包路径不在受信任发布目录内"
-        }
         val sftp = openSftp()
         sftp.connect(15_000)
         try {
+            val requestedRoot = releaseRoots(sftp).firstOrNull { info.apkPath.startsWith(it.trimEnd('/') + "/") }
+                ?: error("更新包路径不在受信任发布目录内")
+            val targetRoot = sftp.realpath(requestedRoot).trimEnd('/') + "/"
+            check(info.apkPath.startsWith(targetRoot) && info.apkPath.substring(targetRoot.length).matches(Regex("[A-Za-z0-9._-]+\\.apk"))) {
+                "更新包路径不在当前账号发布目录内"
+            }
             check(sftp.stat(info.apkPath).size == info.sizeBytes) { "更新包大小与清单不一致" }
             // APKs are relatively large and the default SFTP request window is
             // conservative, which makes high-latency links look unnecessarily
@@ -953,6 +1048,48 @@ class SshCodexClient(
                 override fun close() = output.close()
             })
         } finally { sftp.disconnect() }
+    }
+
+    /** Download one immutable range without sharing the chat connection. */
+    private suspend fun copyUpdateRange(info: UpdateInfo, offset: Long, length: Long,
+        output: OutputStream, onBytes: suspend (Long) -> Unit): Unit = withContext(Dispatchers.IO) {
+        val parent = currentCoroutineContext()
+        val live = java.util.concurrent.atomic.AtomicReference<Session?>()
+        val cancellationWatcher = launch(Dispatchers.IO) {
+            try { awaitCancellation() }
+            finally { if (!parent.isActive) live.get()?.disconnect() }
+        }
+        var connection: Session? = null
+        var channel: ChannelSftp? = null
+        try {
+            parent.ensureActive()
+            val opened = openDedicatedSftp(connectTimeoutMillis = 30_000) {
+                live.set(it)
+                parent.ensureActive()
+            }
+            connection = opened.first
+            channel = opened.second
+            connection.timeout = 30_000
+            withUpdateReadWatchdog(disconnect = { live.get()?.disconnect() }) { received ->
+                val requestedRoot = releaseRoots(channel).firstOrNull { info.apkPath.startsWith(it.trimEnd('/') + "/") }
+                    ?: error("更新包路径不在受信任发布目录内")
+                copySftpUpdateRange(channel, channel.realpath(requestedRoot), info, offset, length, output) { bytes ->
+                    received()
+                    onBytes(bytes)
+                }
+            }
+        } finally {
+            cancellationWatcher.cancel()
+            channel?.disconnect()
+            connection?.disconnect()
+        }
+    }
+
+    internal suspend fun downloadUpdate(info: UpdateInfo, file: File,
+        onProgress: suspend (MediaTransferProgress) -> Unit = {}) {
+        downloadResumableUpdate(info, file,
+            readRange = { offset, length, output, onBytes -> copyUpdateRange(info, offset, length, output, onBytes) },
+            onProgress = onProgress)
     }
 
     suspend fun reportDiagnostic(report: JSONObject) = withContext(Dispatchers.IO) {
@@ -997,14 +1134,11 @@ class SshCodexClient(
      * session can be replaced when the WebSocket reconnects, which would close
      * an otherwise healthy SFTP transfer halfway through a video.
      */
-    private fun openDedicatedSftp(onSession: (Session) -> Unit = {}): Pair<Session, ChannelSftp> {
+    private fun openDedicatedSftp(connectTimeoutMillis: Int = VIDEO_SFTP_CONNECT_TIMEOUT_MS, onSession: (Session) -> Unit = {}): Pair<Session, ChannelSftp> {
         val jsch = JSch()
         JSch.setConfig("ssh-ed25519", "com.jcraft.jsch.bc.SignatureEd25519")
         JSch.setConfig("keypairgen.eddsa", "com.jcraft.jsch.bc.KeyPairGenEdDSA")
-        val knownHost = if (port == 22) host else "[$host]:$port"
-        jsch.setKnownHosts(ByteArrayInputStream(
-            (knownHost + " ssh-ed25519 " + pinnedHostKey() + "\n").toByteArray(Charsets.UTF_8)
-        ))
+        jsch.hostKeyRepository = fingerprintRepository(expectedHostKeyFingerprint)
         jsch.addIdentity(
             "codex-video-download", privateKey.toByteArray(Charsets.UTF_8), null,
             passphrase.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
@@ -1020,15 +1154,15 @@ class SshCodexClient(
             // SFTP subsystem startup can be slow even after SSH authentication
             // succeeds. Avoid the short control-channel timeout used by normal
             // app-server operations while opening the large-file channel.
-            timeout = VIDEO_SFTP_CONNECT_TIMEOUT_MS
+            timeout = connectTimeoutMillis
         }
         onSession(transferSession)
         try {
-            transferSession.connect(VIDEO_SFTP_CONNECT_TIMEOUT_MS)
+            transferSession.connect(connectTimeoutMillis)
             val sftp = (transferSession.openChannel("sftp") as? ChannelSftp)
                 ?: error("无法打开独立视频文件通道")
             try {
-                sftp.connect(VIDEO_SFTP_CONNECT_TIMEOUT_MS)
+                sftp.connect(connectTimeoutMillis)
                 return transferSession to sftp
             } catch (error: Exception) {
                 sftp.disconnect()
@@ -1129,7 +1263,7 @@ class SshCodexClient(
         val sftp = openSftp()
         sftp.connect(15_000)
         try {
-            val root = WORKSPACE_ROOT.trimEnd('/')
+            val root = workspaceRoot.trimEnd('/')
             val base = sftp.realpath(baseDirectory)
             check(base == root || base.startsWith("$root/")) { "文件只能上传到工作区目录" }
             val codex = "$base/codex"
@@ -1177,7 +1311,7 @@ class SshCodexClient(
         val sftp = openSftp()
         sftp.connect(15_000)
         try {
-            val root = WORKSPACE_ROOT.trimEnd('/')
+            val root = workspaceRoot.trimEnd('/')
             val base = sftp.realpath(baseDirectory)
             check(base == root || base.startsWith("$root/")) { "图片只能保存到工作区目录" }
             val codex = "$base/codex"
@@ -1258,7 +1392,7 @@ class SshCodexClient(
             check(sftp.stat(value).isDir) { "终端工作目录不是文件夹" }
             value
         } finally { sftp.disconnect() }
-        val root = WORKSPACE_ROOT.trimEnd('/')
+        val root = workspaceRoot.trimEnd('/')
         check(resolved == root || resolved.startsWith("$root/")) { "终端只能从工作区目录启动" }
         val channel = session?.openChannel("exec") as? ChannelExec ?: error("无法打开 SSH 命令通道")
         val stderr = ByteArrayOutputStream()
@@ -1292,7 +1426,7 @@ class SshCodexClient(
         val sftp = openSftp()
         sftp.connect(15_000)
         val resolved = try { sftp.realpath(path) } finally { sftp.disconnect() }
-        val root = WORKSPACE_ROOT.trimEnd('/')
+        val root = workspaceRoot.trimEnd('/')
         check(resolved == root || resolved.startsWith("$root/")) { "只能查看工作区中的 Git 改动" }
         val quoted = "'" + resolved.replace("'", "'\\''") + "'"
         val command = commandForPath(quoted)
@@ -1372,7 +1506,7 @@ class SshCodexClient(
 
     suspend fun uploadWorkspaceVideo(source: File, name: String, baseDirectory: String): String = withContext(Dispatchers.IO) {
         check(source.isFile && source.length() in 1..MAX_CHAT_VIDEO_BYTES) { "视频文件无效或超过 4 GB" }
-        val root = WORKSPACE_ROOT.trimEnd('/')
+        val root = workspaceRoot.trimEnd('/')
         val base = baseDirectory.trimEnd('/').ifBlank { root }
         require(base == root || base.startsWith("$root/")) { "当前工作区不在允许的项目目录中" }
         val sftp = openSftp()
@@ -1561,6 +1695,14 @@ class SshCodexClient(
 
     private fun disconnect(error: Exception, report: Boolean) {
         if (!closed.compareAndSet(false, true)) return
+        ConnectionDiagnostics.event("transport_closed", JSONObject()
+            .put("diagnosticId", diagnosticId)
+            .put("errorType", error::class.java.simpleName)
+            .put("reason", connectionErrorCategory(error))
+            .put("reportToViewModel", report)
+            .put("sshConnectedBeforeClose", session?.isConnected == true)
+            .put("channelConnectedBeforeClose", channel?.isConnected == true)
+            .put("websocketOpenBeforeClose", websocket?.isOpen == true))
         pending.values.forEach { it.completeExceptionally(error) }
         pending.clear()
         pendingSettings.values.forEach { it.completeExceptionally(error) }
@@ -1579,13 +1721,9 @@ class SshCodexClient(
 
     fun close() = disconnect(IOException("连接已关闭"), report = false)
 
-    private fun pinnedHostKey(): String = when {
-        host == "113.142.217.35" && port == 49904 -> ANDRI_PINNED_HOST_KEY
-        else -> PINNED_HOST_KEY
-    }
-
     companion object {
-        const val RELEASE_ROOT = "/home/ubuntu/codex/mobile-client/releases/"
+        const val RELEASE_ROOT = "/var/lib/andri-downloads/releases/"
+        const val LEGACY_RELEASE_ROOT = "/codex/mobile-client/releases/"
         const val MAX_UPDATE_BYTES = 200L * 1024 * 1024
         const val MAX_CHAT_IMAGE_BYTES = 10 * 1024 * 1024
         /** Keep video transfers bounded while allowing large generated videos to be downloaded. */
@@ -1598,8 +1736,6 @@ class SshCodexClient(
         const val MAX_GIT_DIFF_BYTES = 512 * 1024
         const val MAX_TERMINAL_OUTPUT_BYTES = 256 * 1024
         val VIDEO_EXTENSIONS = setOf("mp4", "m4v", "mov", "3gp", "webm", "mkv", "avi")
-        private const val PINNED_HOST_KEY = "AAAAC3NzaC1lZDI1NTE5AAAAIEW2C/nhNSwYslEGZ5kqoPmpEXFqqYZ9Rv7SSchBBOp+"
-        private const val ANDRI_PINNED_HOST_KEY = "AAAAC3NzaC1lZDI1NTE5AAAAIFTjeijh7ErKCwp9aMJWVza73Cu6rLuwNzybPKtWxTKq"
     }
 }
 

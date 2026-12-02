@@ -40,7 +40,7 @@ internal fun visualizationPreviewLinks(markdown: String): String = markdownCodeO
     val path = runCatching { JSONObject(token.groupValues[1]).getString("path") }.getOrNull()
         ?: return@replace match.value
     if (!isReadableWorkspacePath(path)) return@replace match.value
-    val target = workspacePreviewTarget(workspaceFileLink(path), WORKSPACE_ROOT)
+    val target = workspacePreviewTarget(workspaceFileLink(path), activeWorkspaceRoot)
     if (target == null || target.remote || target.extension !in workspaceHtmlExtensions) match.value
     else "[打开交互预览](<${target.navigationLink}>)"
 }

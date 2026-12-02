@@ -27,10 +27,10 @@ internal class FrostedBackdropState(supported: Boolean) {
 }
 
 @Composable
-internal fun rememberFrostedBackdropState(): FrostedBackdropState {
+internal fun rememberFrostedBackdropState(allowContentCapture: Boolean = true): FrostedBackdropState {
     val view = LocalView.current
-    return remember(view) {
-        FrostedBackdropState(Build.VERSION.SDK_INT >= 31 && view.isHardwareAccelerated)
+    return remember(view, allowContentCapture) {
+        FrostedBackdropState(allowContentCapture && Build.VERSION.SDK_INT >= 31 && view.isHardwareAccelerated)
     }
 }
 
@@ -41,7 +41,7 @@ internal fun Modifier.frostedSource(state: FrostedBackdropState): Modifier =
 /** An empty decoration layer, so recovery cannot swallow errors from screen content. */
 @Composable
 internal fun FrostedBackdrop(state: FrostedBackdropState, color: Color, modifier: Modifier = Modifier) {
-    val fallbackColor = color.copy(alpha = .94f)
+    val fallbackColor = color.copy(alpha = .90f)
     if (!state.enabled) {
         Box(modifier.background(fallbackColor))
         return
@@ -66,8 +66,8 @@ internal fun FrostedBackdrop(state: FrostedBackdropState, color: Color, modifier
         }
         .hazeChild(state.haze, style = HazeStyle(
             backgroundColor = color,
-            tints = listOf(HazeTint(color.copy(alpha = .64f))),
-            blurRadius = 18.dp,
+            tints = listOf(HazeTint(color.copy(alpha = .48f))),
+            blurRadius = 10.dp,
             noiseFactor = 0f,
             fallbackTint = HazeTint(fallbackColor)
         )))

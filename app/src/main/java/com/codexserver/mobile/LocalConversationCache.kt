@@ -17,6 +17,11 @@ internal data class CachedConversationState(
 internal class LocalConversationCache(context: Context) {
     private val file = File(context.filesDir, "conversation-cache.json")
 
+    fun clear() {
+        runCatching { file.delete() }
+        runCatching { File(file.parentFile, file.name + ".tmp").delete() }
+    }
+
     fun load(): CachedConversationState? = runCatching {
         if (!file.isFile || file.length() > MAX_CACHE_BYTES) return null
         val root = JSONObject(file.readText(Charsets.UTF_8))
@@ -95,11 +100,12 @@ internal class LocalConversationCache(context: Context) {
         .put("id", thread.id).put("title", thread.title).put("model", thread.model)
         .put("running", thread.running).put("turnId", thread.turnId).put("cwd", thread.cwd)
         .put("updatedAt", thread.updatedAt).put("serverRole", thread.serverRole)
+        .put("titleIsFallback", thread.titleIsFallback)
 
     private fun decodeThread(value: JSONObject) = CodexThread(
         value.optString("id"), value.optString("title"), value.optString("model"),
         value.optBoolean("running"), value.optString("turnId"), value.optString("cwd"),
-        value.optLong("updatedAt"), value.optString("serverRole")
+        value.optLong("updatedAt"), value.optString("serverRole"), value.optBoolean("titleIsFallback", false)
     ).takeIf { it.id.isNotBlank() }
 
     private fun encodeLine(line: ChatLine): JSONObject = JSONObject()

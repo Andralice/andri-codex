@@ -131,6 +131,12 @@ internal fun distinctChatImageSources(sources: List<String>, baseDirectory: Stri
 internal fun userMessageImageSources(text: String, attachments: List<String>, baseDirectory: String): List<String> =
     distinctChatImageSources(attachments + markdownImageDestinations(text) + plainWorkspaceImagePaths(text, baseDirectory), baseDirectory)
 
+/** Explicit image nodes may repeat in prose; transport references must not add another gallery. */
+internal fun extraChatImageSources(text: String, sources: List<String>, baseDirectory: String): List<String> {
+    val inText = distinctChatImageSources(markdownImageDestinations(text), baseDirectory).toSet()
+    return distinctChatImageSources(sources, baseDirectory).filterNot { it in inText }
+}
+
 private val uploadedImageNotice = Regex("""(?m)^[ \t]*(?:手机)?图片\s*[（(]已保存至项目\s*codex/inbox(?:；按顺序编号，@1、@2 等引用对应图片)?[)）][ \t]*[：:]?[ \t]*(?:\r?\n|$)""")
 
 /** Hide generated transport details in the view without changing the message sent to the model. */
@@ -152,14 +158,4 @@ internal fun removePlainWorkspaceImagePaths(markdown: String, paths: List<String
     return uploadedImageNotice.replace(withoutPaths) { match ->
         if (isInsideMarkdownCode(withoutPaths, match.range.first)) match.value else ""
     }.trim('\r', '\n')
-}
-
-internal fun isInsideMarkdownCode(markdown: String, offset: Int): Boolean {
-    var ticks = 0
-    var index = 0
-    while (index < offset) {
-        if (markdown[index] == '`') ticks++
-        index++
-    }
-    return ticks % 2 == 1
 }

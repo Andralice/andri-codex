@@ -35,6 +35,7 @@ class UpdateCheck {
         try {
             client.connect()
             val info = client.readUpdateInfo(SshCodexClient.RELEASE_ROOT + "latest.json")
+                ?: error("Release manifest is unavailable")
             assertEquals(BuildConfig.VERSION_CODE, info.versionCode)
             assertEquals(BuildConfig.VERSION_NAME, info.versionName)
             val output = ByteArrayOutputStream()

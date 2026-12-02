@@ -24,16 +24,26 @@ internal class TaskRecoveryWorker(context: Context, params: WorkerParameters) : 
         val threadId = inputData.getString(KEY_THREAD_ID)?.takeIf { it.isNotBlank() } ?: return Result.failure()
         val baseDirectory = inputData.getString(KEY_CWD).orEmpty().ifBlank { WORKSPACE_ROOT }
         val settings = applicationContext.getSharedPreferences("connection", Context.MODE_PRIVATE)
+        val accountId = inputData.getString(KEY_ACCOUNT_ID).orEmpty()
+        val profileId = inputData.getString(KEY_PROFILE_ID).orEmpty()
+        if (accountId.isBlank() || profileId.isBlank() ||
+            settings.getString("accountId", "").orEmpty() != accountId ||
+            settings.getString("profileId", "").orEmpty() != profileId) return Result.failure()
         val host = settings.getString("host", "").orEmpty()
         val username = settings.getString("username", "").orEmpty()
         val port = settings.getString("port", "22")?.toIntOrNull() ?: 22
-        val secrets = runCatching { SecureStore(applicationContext) }.getOrNull() ?: return Result.failure()
+        val secrets = runCatching { SecureStore(applicationContext, "profile-$accountId-$profileId") }.getOrNull() ?: return Result.failure()
         val privateKey = runCatching { secrets.get("privateKey") }.getOrDefault("")
         val passphrase = runCatching { secrets.get("passphrase") }.getOrDefault("")
         if (host.isBlank() || username.isBlank() || privateKey.isBlank()) return Result.failure()
 
         CacheMaintenance.trim(applicationContext.cacheDir)
-        val client = SshCodexClient(host, port, username, privateKey, passphrase) { }
+        val fingerprint = settings.getString("hostKeyFingerprint", "").orEmpty()
+        val workspaceRoot = settings.getString("workspaceRoot", baseDirectory).orEmpty()
+        activeWorkspaceRoot = workspaceRoot
+        val client = SshCodexClient(host, port, username, privateKey, passphrase,
+            expectedHostKeyFingerprint = fingerprint, workspaceRoot = workspaceRoot,
+            forcePrivateCodexHome = profileId == "andri-workspace") { }
         val resultRevision = TaskNotifications.revision(applicationContext, threadId)
         return try {
             client.connect()
@@ -153,15 +163,23 @@ internal class TaskRecoveryWorker(context: Context, params: WorkerParameters) : 
     companion object {
         const val KEY_THREAD_ID = "threadId"
         const val KEY_CWD = "cwd"
+        const val KEY_ACCOUNT_ID = "accountId"
+        const val KEY_PROFILE_ID = "profileId"
     }
 }
 
 internal object TaskRecoveryScheduler {
     fun enqueue(context: Context, threadId: String, cwd: String, delaySeconds: Long = 15L) {
         if (threadId.isBlank()) return
+        val accountId = SecureStore(context, "auth").get("accountId")
+        val settings = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
+        val profileId = settings.getString("profileId", "").orEmpty()
+        if (accountId.isBlank() || profileId.isBlank()) return
         val request = OneTimeWorkRequestBuilder<TaskRecoveryWorker>()
             .setInputData(Data.Builder().putString(TaskRecoveryWorker.KEY_THREAD_ID, threadId)
-                .putString(TaskRecoveryWorker.KEY_CWD, cwd).build())
+                .putString(TaskRecoveryWorker.KEY_CWD, cwd)
+                .putString(TaskRecoveryWorker.KEY_ACCOUNT_ID, accountId)
+                .putString(TaskRecoveryWorker.KEY_PROFILE_ID, profileId).build())
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setInitialDelay(delaySeconds.coerceAtLeast(0L), TimeUnit.SECONDS)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)

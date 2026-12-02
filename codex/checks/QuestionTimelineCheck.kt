@@ -73,12 +73,13 @@ class QuestionTimelineCheck {
         val current = listOf(before, q, after)
         val refreshed = mergeHistory(listOf(before, after), current, latestPage = true, activeTurnId = "turn")
         assertEquals(current.map { it.id }, refreshed.map { it.id })
-        val record = foldCompletedProcessLines(refreshed, "turn", true).single()
-        assertEquals("inProgress", record.status)
-        assertEquals(current.map { it.id }, record.processItems.map { it.id })
-        assertEquals(q.answers, record.processItems[1].answers)
-        assertTrue(record.processItems.any { it.status == "answered" })
-        assertTrue(record.questions.isEmpty()) // Question has no independent bottom-level row.
+        val rows = foldCompletedProcessLines(refreshed, "turn", true)
+        assertEquals(listOf("thought", "request", "thought"), rows.map { it.role })
+        assertEquals(listOf(before), rows.first().processItems)
+        assertEquals(q.copy(afterId = before.id), rows[1])
+        assertEquals(q.answers, rows[1].answers)
+        assertEquals(listOf(after), rows.last().processItems)
+
     }
 
     @Test fun explicitAnchorRepairsTailPositionAndSurvivesRepeatedHistoryRefresh() {
@@ -114,9 +115,9 @@ class QuestionTimelineCheck {
             latestPage = true, activeTurnId = "new")
         assertEquals(listOf(first.id, q.id, last.id, active.id, queued.id), refreshed.map { it.id })
         val rows = placeActiveProcessAtReadingEdge(foldCompletedProcessLines(refreshed, "new", true), "new", true)
-        assertEquals(listOf("thought:old", "queued", "thought:new"), rows.map { it.id })
-        assertEquals(q, rows.first().processItems[1])
-        assertTrue(rows.last().processItems.none(::isInlineUserInputRequest))
+        assertEquals(listOf("thought", "request", "thought", "thought", "user"), rows.map { it.role })
+        assertEquals(q, rows[1])
+        assertEquals(listOf(first, q, last, active, queued), rows.flatMap { if (it.role == "thought") it.processItems else listOf(it) })
     }
 
     @Test fun liveRequestUsesToolItemAnchorAndRetainsItAfterReply() {
@@ -139,7 +140,7 @@ class QuestionTimelineCheck {
         val merged = mergeHistory(listOf(before, after), listOf(before, after, q), latestPage = true)
         assertEquals("turn", merged[1].turnId)
         assertEquals(listOf(before.id, q.id, after.id), foldCompletedProcessLines(merged, "turn", true)
-            .single().processItems.map { it.id })
+            .flatMap { if (it.role == "thought") it.processItems else listOf(it) }.map { it.id })
     }
 
     @Test fun missingOrCrossTurnAnchorsNeverMoveAQuestionIntoAnotherTurn() {
@@ -158,4 +159,5 @@ class QuestionTimelineCheck {
         assertEquals(current.map { it.id }.toSet(), restored.map { it.id }.toSet())
         assertEquals(2, restored.size)
     }
+
 }

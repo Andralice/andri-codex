@@ -139,4 +139,48 @@ class UpdateFlowCheck {
             assertFalse(downloaded.file.exists())
         } finally { directory.deleteRecursively() }
     }
+    @Test fun failedFinalManifestCheckKeepsVerifiedCacheAndRetrySkipsDownload() = runBlocking {
+        val directory = directory()
+        try {
+            val info = release(8)
+            var reads = 0
+            var calls = 0
+            val failure = runCatching { downloadCurrentUpdate(directory, {
+                if (++reads == 2) throw java.io.IOException("Connection lost after download")
+                info
+            }, { _, file -> calls++; file.writeBytes(payload(8)) }, ::verify) }
+            assertTrue(failure.isFailure)
+            assertEquals(1, directory.listFiles()!!.count { it.extension == "apk" })
+            val downloaded = downloadCurrentUpdate(directory, { info }, { _, _ -> calls++ }, ::verify)
+            assertNotNull(downloaded)
+            assertEquals(1, calls)
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun cancellationAfterTransferKeepsBytesButNeverReturnsInstallableState() = runBlocking {
+        val directory = directory()
+        try {
+            val info = release(8)
+            val failure = runCatching { downloadCurrentUpdate(directory, { info }, { _, file ->
+                file.writeBytes(payload(8))
+                throw kotlinx.coroutines.CancellationException("Cancelled after rename")
+            }, ::verify) }.exceptionOrNull()
+            assertTrue(failure is kotlinx.coroutines.CancellationException)
+            assertEquals(1, directory.listFiles()!!.size)
+            val result = downloadCurrentUpdate(directory, { info }, { _, _ -> fail("Must reuse cache") }, ::verify)
+            assertNotNull(result)
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun failedSignatureVerificationDeletesCompletedApk() = runBlocking {
+        val directory = directory()
+        try {
+            val failure = runCatching { downloadCurrentUpdate(directory, { release(8) }, { _, file ->
+                file.writeBytes(payload(8))
+            }, { _, _ -> error("APK signature mismatch") }) }
+            assertTrue(failure.isFailure)
+            assertTrue(directory.listFiles()!!.isEmpty())
+        } finally { directory.deleteRecursively() }
+    }
+
 }

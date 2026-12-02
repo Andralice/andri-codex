@@ -89,6 +89,12 @@ APP_BASE_NAME=${0##*/}
 APP_HOME=$( cd -P "${APP_HOME:-./}" > /dev/null && printf '%s
 ' "$PWD" ) || exit
 
+# This host's optional build runner serializes builds across all worktrees and
+# moves Java processes out of the chat service before starting any JVM.
+if [ "$(uname -s)" = Linux ] && [ -x "$HOME/.local/bin/andri-build" ] && [ "${ANDRI_BUILD_ISOLATED:-}" != 1 ]; then
+    exec "$HOME/.local/bin/andri-build" "$APP_HOME/gradlew" "$@"
+fi
+
 # Use the maximum available, or set MAX_FD != -1 to use that value.
 MAX_FD=maximum
 

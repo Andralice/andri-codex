@@ -25,13 +25,22 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.compose.animation.*
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.keyframes
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.snap
 import androidx.compose.foundation.*
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
@@ -43,6 +52,7 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyColumn
@@ -64,6 +74,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.graphics.SolidColor
@@ -107,6 +118,7 @@ import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.Dialog
@@ -120,6 +132,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collectLatest
 import com.caverock.androidsvg.SVG
 import org.json.JSONObject
 import org.json.JSONArray
@@ -147,15 +160,52 @@ import android.webkit.WebViewClient
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.text.method.LinkMovementMethod
+import android.text.style.ReplacementSpan
+import org.commonmark.node.Code
 import io.noties.markwon.AbstractMarkwonPlugin
 import io.noties.markwon.Markwon
 import io.noties.markwon.MarkwonConfiguration
+import io.noties.markwon.MarkwonSpansFactory
 import io.noties.markwon.core.MarkwonTheme
 import io.noties.markwon.linkify.LinkifyPlugin
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.ext.tables.TablePlugin
 import io.noties.markwon.ext.tasklist.TaskListPlugin
 import kotlin.math.roundToInt
+
+internal object ChatPalette {
+    val page = Color(0xFFFFFFFF)
+    val control = Color(0xFFFCFAF6)
+    val userBubble = Color(0xFFF2EEE7)
+    val code = Color(0xFFF7F4EE)
+    val text = Color(0xFF302B25)
+    val muted = Color(0xFF8A847B)
+    val secondary = Color(0xFF70685F)
+    val rule = Color(0xFFE2DACA)
+    val failure = Color(0xFFB0543F)
+}
+
+private val ChatMotionEasing = CubicBezierEasing(0.2f, 0.8f, 0.2f, 1f)
+internal val LocalReduceMotion = staticCompositionLocalOf { false }
+
+@Composable
+internal fun rememberPressScale(interactionSource: MutableInteractionSource, pressedScale: Float): Float {
+    val pressed by interactionSource.collectIsPressedAsState()
+    val reducedMotion = LocalReduceMotion.current
+    return animateFloatAsState(
+        targetValue = if (pressed && !reducedMotion) pressedScale else 1f,
+        animationSpec = if (reducedMotion) snap() else tween(85, easing = ChatMotionEasing),
+        label = "press-scale"
+    ).value
+}
+
+private fun processExpandTransition(reducedMotion: Boolean): EnterTransition =
+    if (reducedMotion) fadeIn(tween(80))
+    else expandVertically(animationSpec = tween(260, easing = ChatMotionEasing)) + fadeIn(tween(180, easing = ChatMotionEasing))
+
+private fun processCollapseTransition(reducedMotion: Boolean): ExitTransition =
+    if (reducedMotion) fadeOut(tween(80))
+    else shrinkVertically(animationSpec = tween(260, easing = ChatMotionEasing)) + fadeOut(tween(180, easing = ChatMotionEasing))
 
 private val LightColors = lightColorScheme(
     primary = Color(0xFF896B4D), onPrimary = Color.White,
@@ -189,6 +239,8 @@ class MainActivity : ComponentActivity() {
         notificationThreadId = intent?.getStringExtra("threadId")
         setContent {
             AppTheme(colorScheme = LightColors) {
+                var settingsOpen by rememberSaveable { mutableStateOf(false) }
+                CompositionLocalProvider(LocalOpenSettings provides { settingsOpen = true }) {
                 Box(Modifier.fillMaxSize()) {
                 val connectAfterNotificationPrompt = remember { mutableStateOf(false) }
                 var notificationPermissionRequested by rememberSaveable { mutableStateOf(false) }
@@ -269,42 +321,8 @@ class MainActivity : ComponentActivity() {
                 val legacyImagePicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
                     result.data?.data?.let { importImageUris(listOf(it)) }
                 }
-                val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-                    if (uri != null) lifecycleScope.launch {
-                        var staged: File? = null
-                        runCatching {
-                            withContext(Dispatchers.IO) {
-                                val displayName = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                                    ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
-                                    ?.takeIf { it.isNotBlank() }
-                                    ?: uri.lastPathSegment.orEmpty().substringAfterLast(':').ifBlank { "video.mp4" }
-                                check(displayName.substringAfterLast('.', "").lowercase() in SshCodexClient.VIDEO_EXTENSIONS) {
-                                    "请选择 MP4、MOV、M4V、3GP、WebM、MKV 或 AVI 视频"
-                                }
-                                val directory = File(cacheDir, "video-attachments").apply { mkdirs() }
-                                val file = File(directory, "${java.util.UUID.randomUUID()}-${displayName.substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_")}")
-                                staged = file
-                                contentResolver.openInputStream(uri)?.use { input -> file.outputStream().use { output ->
-                                    val buffer = ByteArray(128 * 1024)
-                                    var total = 0L
-                                    while (true) {
-                                        val count = input.read(buffer)
-                                        if (count < 0) break
-                                        total += count
-                                        check(total <= SshCodexClient.MAX_CHAT_VIDEO_BYTES) { "视频超过 4 GB" }
-                                        output.write(buffer, 0, count)
-                                    }
-                                    check(total > 0) { "视频文件为空" }
-                                } } ?: error("无法读取视频")
-                                file to displayName
-                            }
-                        }.onSuccess { (file, name) -> runCatching { vm.importVideo(file, name) }
-                            .onFailure { file.delete(); vm.reportChatError(it.message.orEmpty(), "视频添加失败") } }
-                            .onFailure { staged?.delete(); vm.reportChatError(it.message.orEmpty(), "视频添加失败") }
-                    }
-                }
                 val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-                    if (uri != null) receiveSharedUris(listOf(uri))
+                    if (uri != null) receiveSharedUris(listOf(uri), routeVideos = true)
                 }
                 var workspacePage by rememberSaveable(vm.activeId) { mutableStateOf(false) }
                 var initialConversationResolved by rememberSaveable { mutableStateOf(vm.activeId != null) }
@@ -393,6 +411,8 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 val destination = when {
+                    vm.authLoading -> "auth-loading"
+                    vm.authUser == null -> "auth"
                     !vm.connected && !vm.recoveringConnection -> "connection"
                     !vm.connected && vm.connecting && vm.privateKey.isNotBlank() && vm.activeThread == null && !vm.hasCachedSession -> "connecting"
                     !vm.connected && vm.activeThread == null && !vm.hasCachedSession -> "connection"
@@ -403,7 +423,21 @@ class MainActivity : ComponentActivity() {
                     else -> "chat"
                 }
                 val fullscreenPreview = destination == "workspace" && workspaceTab == 5 && previewSources.isNotEmpty()
+                val markdownPageTheme = rememberMarkdownTheme()
+                val usesConversationTheme = destination == "chat" || destination == "workspace"
                 FullscreenPreviewWindow(fullscreenPreview, window)
+                LaunchedEffect(destination, fullscreenPreview, markdownPageTheme.dark) {
+                    if (!fullscreenPreview) {
+                        val barColor = if (usesConversationTheme) markdownPageTheme.page.toArgb() else systemBarColor
+                        window.statusBarColor = if (destination == "chat") android.graphics.Color.TRANSPARENT else barColor
+                        if (android.os.Build.VERSION.SDK_INT >= 29) window.isStatusBarContrastEnforced = !usesConversationTheme
+                        window.navigationBarColor = barColor
+                        androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
+                            isAppearanceLightStatusBars = !usesConversationTheme || !markdownPageTheme.dark
+                            isAppearanceLightNavigationBars = !usesConversationTheme || !markdownPageTheme.dark
+                        }
+                    }
+                }
                 val mainScreen = MainScreen(destination, vm.activeThread,
                     workspace = workspaceSession.takeIf { destination == "workspace" },
                     project = workspaceProject.takeIf { destination == "workspace" })
@@ -421,8 +455,13 @@ class MainActivity : ComponentActivity() {
                         intent.removeExtra("threadId")
                     }
                 }
-                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    Box(Modifier.fillMaxSize().then(if (fullscreenPreview) Modifier else Modifier.safeDrawingPadding().imePadding())) {
+                Surface(Modifier.fillMaxSize(), color = if (usesConversationTheme) markdownPageTheme.page else MaterialTheme.colorScheme.background) {
+                    Box(Modifier.fillMaxSize().then(when {
+                        fullscreenPreview -> Modifier
+                        destination == "chat" -> Modifier.windowInsetsPadding(
+                            WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)).imePadding()
+                        else -> Modifier.safeDrawingPadding().imePadding()
+                    })) {
                         AnimatedContent(
                             targetState = mainScreen,
                             contentKey = { it.key },
@@ -462,6 +501,15 @@ class MainActivity : ComponentActivity() {
                         ) { page ->
                             val screen = page.destination
                             when {
+                                screen == "auth-loading" -> Column(Modifier.fillMaxSize().padding(32.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center) {
+                                    BrandMark(44)
+                                    Spacer(Modifier.height(24.dp))
+                                    CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                                    Text("正在恢复登录状态…", Modifier.padding(top = 14.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                screen == "auth" -> AuthScreen(vm)
                                 screen == "connecting" -> Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.Center) {
                                     BrandMark(44)
@@ -496,7 +544,6 @@ class MainActivity : ComponentActivity() {
                                             })
                                         }
                                     },
-                                    addVideo = { videoPicker.launch(arrayOf("video/*")) },
                                     addFiles = { filePicker.launch(arrayOf("*/*")) }) }
                             }
                         }
@@ -527,12 +574,16 @@ class MainActivity : ComponentActivity() {
                         }) { Text("忽略") } }
                     )
                 }
-                if (vm.historyDialog) ReleaseHistoryDialog(vm) { file -> installUpdate(this@MainActivity, file) }
-                if (vm.updateDialog && !vm.historyDialog && vm.visibleRequestId == null && vm.connected) UpdateDialog(vm) { file ->
-                    runCatching { installUpdate(this@MainActivity, file) }
+                if (settingsOpen || vm.historyDialog ||
+                    (vm.updateDialog && vm.visibleRequestId == null && vm.connected)) SettingsHost(vm, settingsOpen,
+                    dismiss = { settingsOpen = false }) { file ->
+                    runCatching {
+                        installUpdate(this@MainActivity, file, beforeInstall = vm::prepareForPackageReplacement)
+                    }
                         .onFailure { vm.reportInstallError("无法打开系统安装器：" + it.message) }
                 }
             }
+        }
         }
         }
         receiveSharedFiles(intent)
@@ -571,7 +622,7 @@ class MainActivity : ComponentActivity() {
         receiveSharedUris(uris.toList())
     }
 
-    private fun receiveSharedUris(uris: List<Uri>) {
+    private fun receiveSharedUris(uris: List<Uri>, routeVideos: Boolean = false) {
         lifecycleScope.launch {
             for (uri in uris.take(20)) {
                 var staged: File? = null
@@ -580,6 +631,7 @@ class MainActivity : ComponentActivity() {
                         val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                             ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
                             ?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment.orEmpty().substringAfterLast(':').ifBlank { "shared-file" }
+                        val video = routeVideos && name.substringAfterLast('.', "").lowercase(Locale.ROOT) in SshCodexClient.VIDEO_EXTENSIONS
                         val safeName = name.substringAfterLast('/').substringAfterLast('\\')
                             .replace(Regex("[^A-Za-z0-9._-]"), "_").take(120).ifBlank { "shared-file" }
                         val directory = File(cacheDir, "shared-files").apply { mkdirs() }
@@ -592,7 +644,9 @@ class MainActivity : ComponentActivity() {
                                 val count = input.read(buffer)
                                 if (count < 0) break
                                 total += count
-                                check(total <= SshCodexClient.MAX_SHARED_FILE_BYTES) { "文件超过 512 MB" }
+                                check(total <= if (video) SshCodexClient.MAX_CHAT_VIDEO_BYTES else SshCodexClient.MAX_SHARED_FILE_BYTES) {
+                                    if (video) "视频超过 4 GB" else "文件超过 512 MB"
+                                }
                                 output.write(buffer, 0, count)
                             }
                         } } ?: error("无法读取分享的文件")
@@ -600,9 +654,11 @@ class MainActivity : ComponentActivity() {
                         Triple(file, name, contentResolver.getType(uri).orEmpty().ifBlank { "application/octet-stream" })
                     }
                 }.onSuccess { (file, name, mime) ->
-                    runCatching { vm.importSharedFile(file, name, mime) }
-                        .onFailure { file.delete(); vm.error = "添加分享文件失败：${it.message}" }
-                }.onFailure { staged?.delete(); vm.error = "接收分享文件失败：${it.message}" }
+                    runCatching {
+                        if (routeVideos && name.substringAfterLast('.', "").lowercase(Locale.ROOT) in SshCodexClient.VIDEO_EXTENSIONS) vm.importVideo(file, name)
+                        else vm.importSharedFile(file, name, mime)
+                    }.onFailure { file.delete(); vm.error = "添加文件失败：${it.message}" }
+                }.onFailure { staged?.delete(); vm.error = "读取文件失败：${it.message}" }
             }
             if (uris.size > 20) vm.error = "一次最多接收 20 个文件，已忽略其余文件"
             setIntent(Intent(this@MainActivity, MainActivity::class.java))
@@ -617,22 +673,25 @@ private fun BrandMark(size: Int = 40) {
     Box(Modifier.size(size.dp).background(MaterialTheme.colorScheme.primary, RoundedCornerShape((size / 2.4f).dp)),
         contentAlignment = Alignment.Center) {
         Text("A", color = MaterialTheme.colorScheme.onPrimary, fontSize = (size * 0.5f).sp,
-            fontWeight = FontWeight.Bold, fontFamily = LocalAppFont.current.headingFontFamily)
+            fontWeight = FontWeight.Medium, fontFamily = FontFamily.Serif)
     }
 }
 
 @Composable
-private fun LineIcon(name: String, modifier: Modifier = Modifier.size(20.dp), color: Color = LocalContentColor.current) {
+internal fun LineIcon(name: String, modifier: Modifier = Modifier.size(20.dp), color: Color = LocalContentColor.current) {
     val resource = when (name) {
         "paperclip" -> R.drawable.ic_material_attach_file
         "sliders" -> R.drawable.ic_material_tune
         "code" -> R.drawable.ic_material_code
+        "branch" -> R.drawable.ic_workspace_branch
+        "terminal" -> R.drawable.ic_workspace_terminal
         "chevron" -> R.drawable.ic_material_chevron_right
         "back" -> R.drawable.ic_material_arrow_back
         "sidebar" -> R.drawable.ic_material_menu_open
         "plus" -> R.drawable.ic_material_add
         "send", "paperplane" -> R.drawable.ic_material_north
-        "north" -> R.drawable.ic_material_north
+        "north", "arrow-down" -> R.drawable.ic_material_north
+        "chevron-down" -> R.drawable.ic_material_expand_less
         "pause" -> R.drawable.ic_material_pause
         "play" -> R.drawable.ic_material_play_arrow
         "chevron-up" -> R.drawable.ic_material_expand_less
@@ -668,7 +727,7 @@ private fun LineIcon(name: String, modifier: Modifier = Modifier.size(20.dp), co
         "info" -> R.drawable.ic_material_info_outline
         else -> R.drawable.ic_material_info_outline
     }
-    Icon(painterResource(resource), contentDescription = null, modifier = modifier, tint = color)
+    Icon(painterResource(resource), contentDescription = null, modifier = if (name == "arrow-down" || name == "chevron-down") modifier.graphicsLayer { rotationZ = 180f } else modifier, tint = color)
 }
 
 @Composable
@@ -687,7 +746,7 @@ internal fun ActionLabel(icon: String?, label: String, color: Color = Color.Unsp
 }
 
 @Composable
-private fun MutedText(value: String, modifier: Modifier = Modifier) {
+internal fun MutedText(value: String, modifier: Modifier = Modifier) {
     Text(value, modifier, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
 }
 
@@ -700,7 +759,7 @@ private fun ErrorText(error: String) {
             modifier = Modifier.animateContentSize(tween(180))) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("!", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold, modifier = Modifier.padding(end = 8.dp))
+                    Text("!", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Medium, modifier = Modifier.padding(end = 8.dp))
                     Text("操作未完成", Modifier.weight(1f), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
                     TextButton({ expanded = !expanded }) {
                         ActionLabel(if (expanded) "chevron-up" else "chevron", if (expanded) "收起" else "查看详情", iconSize = 14.dp, fontSize = 12.sp)
@@ -718,33 +777,95 @@ private fun ErrorText(error: String) {
 
 @Composable
 private fun ConnectionScreen(vm: MobileViewModel, connect: () -> Unit, importKey: () -> Unit) {
+    if (vm.authUser?.role == "member") {
+        Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                BrandMark()
+                Text("Andri", fontSize = 21.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.weight(1f))
+                TextButton(vm::logout, enabled = !vm.authBusy) { Text("退出账号") }
+            }
+            Spacer(Modifier.height(20.dp))
+            Text("正在进入你的 Andri 工作区", fontSize = 24.sp, fontWeight = FontWeight.Medium)
+            Text("服务器和独立连接身份会自动准备，无需选择服务器或导入 SSH 密钥。",
+                color = MaterialTheme.colorScheme.onSurfaceVariant, lineHeight = 22.sp)
+            if (vm.connecting) {
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Text(vm.status.ifBlank { "正在连接…" }, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                TextButton(vm::cancelConnection) { ActionLabel("close", "取消连接") }
+            } else {
+                vm.error.takeIf { it.isNotBlank() }?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                Button(onClick = connect, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                    shape = RoundedCornerShape(16.dp)) { Text("重试连接") }
+            }
+        }
+        return
+    }
+    var addServerOpen by rememberSaveable { mutableStateOf(false) }
+    var manageMembersOpen by rememberSaveable { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             BrandMark()
-            Text("Andri", fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
+            Text("Andri", fontSize = 21.sp, fontWeight = FontWeight.Medium)
             Spacer(Modifier.weight(1f))
+                TextButton(vm::logout, enabled = !vm.authBusy) { Text("退出账号") }
         }
         Spacer(Modifier.height(12.dp))
-        Text("工作，随你而行。", fontSize = 30.sp, lineHeight = 40.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.8).sp, fontFamily = LocalAppFont.current.headingFontFamily)
+        Text("工作，随你而行。", fontSize = 30.sp, lineHeight = 40.sp, fontWeight = FontWeight.Medium, letterSpacing = (-0.8).sp, fontFamily = FontFamily.Serif)
         Text("从手机继续对话，让任务在服务器上运行。", color = MaterialTheme.colorScheme.onSurfaceVariant,
             fontSize = 14.sp, lineHeight = 22.sp)
         Surface(shape = RoundedCornerShape(22.dp), color = MaterialTheme.colorScheme.surface, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
             Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                MutedText("服务器连接")
-                ConnectionField("服务器地址", vm.host, { vm.host = it }, !vm.connecting)
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    ConnectionField("端口", vm.port, { vm.port = it }, !vm.connecting, Modifier.weight(1f), true)
-                    ConnectionField("用户名", vm.username, { vm.username = it }, !vm.connecting, Modifier.weight(2f))
+                MutedText("${vm.authUser?.username.orEmpty()} · ${if (vm.authUser?.isOwner == true) "所有者账号" else "个人账号"}")
+                if (vm.authUser?.isOwner == true) {
+                    TextButton(onClick = { manageMembersOpen = true; vm.refreshManagedMembers() }, enabled = !vm.authBusy) {
+                        ActionLabel("settings", "管理朋友账号")
+                    }
                 }
-                ConnectionField("工作目录", vm.cwd, { vm.cwd = it }, !vm.connecting)
+                Text(if (vm.authUser?.isOwner == true) "选择服务器" else "默认 Andri 工作区",
+                    fontWeight = FontWeight.Medium)
+                val firstMemberServerId = vm.authProfiles.firstOrNull { it.id != "andri-workspace" }?.id
+                vm.authProfiles.forEach { profile ->
+                    val isMemberDefault = vm.authUser?.role == "member" && profile.id == "andri-workspace"
+                    if (vm.authUser?.role == "member" && profile.id == firstMemberServerId) {
+                        Text("自己的服务器", fontWeight = FontWeight.Medium)
+                    }
+                    Surface(onClick = { vm.selectServerProfile(profile.id) },
+                        enabled = !vm.connecting && !isMemberDefault,
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (vm.selectedProfileId == profile.id) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surfaceVariant) {
+                        Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                            Text(profile.name, fontWeight = FontWeight.Medium)
+                            MutedText("${profile.host}:${profile.port} · ${profile.username}")
+                        }
+                    }
+                }
+                if (vm.authUser != null) {
+                    TextButton(onClick = { addServerOpen = true }, enabled = !vm.authBusy && !vm.connecting) {
+                        ActionLabel("plus", if (vm.authUser?.isOwner == true) "手动添加服务器" else "添加自己的服务器")
+                    }
+                }
+                if (vm.authProfiles.isEmpty()) MutedText("当前账号没有可用的服务器配置。")
+                ConnectionField("服务器地址", vm.host, {}, false)
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ConnectionField("端口", vm.port, {}, false, Modifier.weight(1f), true)
+                    ConnectionField("用户名", vm.username, {}, false, Modifier.weight(2f))
+                }
+                ConnectionField("空白工作区", vm.cwd, {}, false)
+                vm.authError.takeIf { it.isNotBlank() }?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
             }
         }
         Surface(onClick = importKey, enabled = !vm.connecting, shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surface, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
             Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Box(Modifier.size(40.dp).background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(12.dp)),
-                    contentAlignment = Alignment.Center) { Text("SSH", color = MaterialTheme.colorScheme.onPrimaryContainer, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                    contentAlignment = Alignment.Center) { Text("SSH", color = MaterialTheme.colorScheme.onPrimaryContainer, fontSize = 11.sp, fontWeight = FontWeight.Medium) }
                 Column(Modifier.weight(1f)) {
                     Text(if (vm.privateKey.isBlank()) "导入 SSH 私钥" else "SSH 私钥已就绪", fontWeight = FontWeight.Medium)
                     MutedText(if (vm.privateKey.isBlank()) "选择手机中的私钥文件" else "点击更换私钥")
@@ -755,7 +876,7 @@ private fun ConnectionScreen(vm: MobileViewModel, connect: () -> Unit, importKey
         if (vm.privateKey.isNotBlank()) OutlinedTextField(vm.passphrase, { vm.passphrase = it }, label = { Text("私钥口令（如有）") },
             modifier = Modifier.fillMaxWidth(), singleLine = true, visualTransformation = PasswordVisualTransformation(),
             shape = RoundedCornerShape(14.dp), enabled = !vm.connecting)
-        Button(connect, enabled = vm.privateKey.isNotBlank() && !vm.connecting,
+        Button(connect, enabled = vm.authUser != null && vm.selectedProfile != null && vm.privateKey.isNotBlank() && !vm.connecting,
             modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp), shape = RoundedCornerShape(18.dp),
             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primaryContainer,
                 contentColor = MaterialTheme.colorScheme.onPrimaryContainer)) {
@@ -764,12 +885,156 @@ private fun ConnectionScreen(vm: MobileViewModel, connect: () -> Unit, importKey
         }
         if (vm.connecting) TextButton(vm::cancelConnection) { ActionLabel("close", "取消连接") }
         TextButton(vm::openHistory) { ActionLabel("history", "历史版本与恢复下载 · v" + BuildConfig.VERSION_NAME) }
-        BackgroundConnectionSettingsButton()
-        FontSettingsButton()
+        SettingsEntry()
         MutedText("连接前验证服务器身份 · 中转密钥留在服务器")
         ErrorText(vm.error)
 
     }
+    if (addServerOpen) AddServerProfileDialog(vm) { addServerOpen = false }
+    if (manageMembersOpen) ManagedAccountsDialog(vm) { manageMembersOpen = false }
+}
+
+@Composable
+private fun ManagedAccountsDialog(vm: MobileViewModel, onDismiss: () -> Unit) {
+    var username by rememberSaveable { mutableStateOf("") }
+    var password by rememberSaveable { mutableStateOf("") }
+    var createdCredentials by rememberSaveable { mutableStateOf("") }
+    var resettingMember by remember { mutableStateOf<ManagedMember?>(null) }
+    var resetPassword by rememberSaveable { mutableStateOf("") }
+    var notice by rememberSaveable { mutableStateOf("") }
+    AlertDialog(onDismissRequest = onDismiss,
+        title = { Text(if (resettingMember == null) "朋友账号" else "重置密码") },
+        text = {
+            Column(Modifier.heightIn(max = 560.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (resettingMember == null) {
+                    OutlinedTextField(username, { username = it }, label = { Text("新账号") }, singleLine = true,
+                        enabled = !vm.authBusy)
+                    OutlinedTextField(password, { password = it }, label = { Text("初始密码（至少 10 位）") }, singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(), enabled = !vm.authBusy)
+                    Button(onClick = {
+                        vm.createManagedMember(username.trim(), password) { user ->
+                            if (user != null) {
+                                createdCredentials = "账号：${user.username}\n初始密码：$password"
+                                username = ""
+                                password = ""
+                                notice = "账号已创建，请把初始密码单独交给朋友。"
+                            }
+                        }
+                    }, enabled = !vm.authBusy && username.isNotBlank() && password.length >= 10,
+                        modifier = Modifier.fillMaxWidth()) {
+                        if (vm.authBusy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        else Text("创建朋友账号")
+                    }
+                    if (createdCredentials.isNotBlank()) SelectionContainer {
+                        Text(createdCredentials, style = MaterialTheme.typography.bodyMedium)
+                    }
+                    if (vm.managedMembersBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    vm.managedMembers.forEach { member ->
+                        Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(member.username, fontWeight = FontWeight.Medium)
+                                MutedText(if (member.enabled) "可登录" else "已停用")
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(enabled = !vm.authBusy, onClick = { vm.setManagedMemberEnabled(member, !member.enabled) }) {
+                                        Text(if (member.enabled) "停用" else "启用")
+                                    }
+                                    TextButton(enabled = !vm.authBusy, onClick = {
+                                        resettingMember = member
+                                        resetPassword = ""
+                                        notice = ""
+                                    }) { Text("重置密码") }
+                                }
+                            }
+                        }
+                    }
+                    if (vm.managedMembers.isEmpty() && !vm.managedMembersBusy) MutedText("还没有朋友账号。")
+                } else {
+                    Text("为 ${resettingMember?.username.orEmpty()} 设置新密码；重置后，对方需要重新登录。")
+                    OutlinedTextField(resetPassword, { resetPassword = it }, label = { Text("新密码（至少 10 位）") },
+                        singleLine = true, visualTransformation = PasswordVisualTransformation(), enabled = !vm.authBusy)
+                    Button(onClick = {
+                        val member = resettingMember ?: return@Button
+                        vm.resetManagedMemberPassword(member, resetPassword) { success ->
+                            if (success) {
+                                createdCredentials = "账号：${member.username}\n新密码：$resetPassword"
+                                notice = "密码已重置，请将新密码单独交给朋友。"
+                                resetPassword = ""
+                                resettingMember = null
+                            }
+                        }
+                    }, enabled = !vm.authBusy && resetPassword.length >= 10,
+                        modifier = Modifier.fillMaxWidth()) { Text("确认重置") }
+                }
+                if (notice.isNotBlank()) Text(notice, color = MaterialTheme.colorScheme.primary, fontSize = 12.sp)
+                vm.authError.takeIf { it.isNotBlank() }?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } },
+        dismissButton = { if (resettingMember != null) TextButton(onClick = { resettingMember = null }) { Text("返回") } })
+}
+
+@Composable
+private fun AuthScreen(vm: MobileViewModel) {
+    var username by rememberSaveable { mutableStateOf("") }
+    var password by rememberSaveable { mutableStateOf("") }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 26.dp, vertical = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Spacer(Modifier.height(36.dp))
+        BrandMark(56)
+        Text("Andri", fontSize = 25.sp, fontWeight = FontWeight.Medium)
+        Text("登录后进入自己的工作区", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(username, { username = it }, modifier = Modifier.fillMaxWidth(),
+            label = { Text("账号") }, singleLine = true, enabled = !vm.authBusy,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text), shape = RoundedCornerShape(14.dp))
+        OutlinedTextField(password, { password = it }, modifier = Modifier.fillMaxWidth(),
+            label = { Text("密码") }, singleLine = true, enabled = !vm.authBusy,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), shape = RoundedCornerShape(14.dp))
+        Button({ vm.login(username.trim(), password) }, modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp),
+            enabled = !vm.authBusy && username.isNotBlank() && password.isNotBlank(), shape = RoundedCornerShape(16.dp)) {
+            if (vm.authBusy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            else Text("登录", fontSize = 16.sp)
+        }
+        if (vm.canRetryAuthentication) TextButton(onClick = vm::retryRestoreAuthentication,
+            enabled = !vm.authLoading && !vm.authBusy) { Text("重试恢复已保存的登录状态") }
+        vm.authError.takeIf { it.isNotBlank() }?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
+        MutedText("登录状态会保留在这台设备；退出账号后会清除本机工作区缓存。")
+    }
+}
+
+@Composable
+private fun AddServerProfileDialog(vm: MobileViewModel, onDismiss: () -> Unit) {
+    var name by rememberSaveable { mutableStateOf("") }
+    var host by rememberSaveable { mutableStateOf("") }
+    var port by rememberSaveable { mutableStateOf("22") }
+    var username by rememberSaveable { mutableStateOf("") }
+    var workspace by rememberSaveable { mutableStateOf("") }
+    var fingerprint by rememberSaveable { mutableStateOf("") }
+    AlertDialog(onDismissRequest = onDismiss,
+        title = { Text(if (vm.authUser?.isOwner == true) "手动添加服务器" else "添加自己的服务器") },
+        text = {
+            Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(name, { name = it }, label = { Text("显示名称") }, singleLine = true)
+                OutlinedTextField(host, { host = it }, label = { Text("地址") }, singleLine = true)
+                OutlinedTextField(port, { port = it }, label = { Text("SSH 端口") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                OutlinedTextField(username, { username = it }, label = { Text("SSH 用户名") }, singleLine = true)
+                OutlinedTextField(workspace, { workspace = it }, label = { Text("空白工作区绝对路径") }, singleLine = true)
+                OutlinedTextField(fingerprint, { fingerprint = it }, label = { Text("主机密钥指纹（SHA256:…）") }, singleLine = true)
+                Text("SSH 私钥只保存在这台手机的安全存储中。", fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                vm.authError.takeIf { it.isNotBlank() }?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
+            }
+        },
+        confirmButton = { TextButton(enabled = !vm.authBusy && name.isNotBlank() && host.isNotBlank() && username.isNotBlank() &&
+                workspace.startsWith("/") && fingerprint.startsWith("SHA256:"),
+            onClick = { vm.addServerProfile(name, host, port, username, workspace, fingerprint); onDismiss() }) { Text("添加") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } })
 }
 
 @Composable
@@ -786,54 +1051,36 @@ private fun ConnectionField(label: String, value: String, change: (String) -> Un
 }
 
 @Composable
-private fun AppMenu(vm: MobileViewModel, thread: CodexThread? = null, openWorkspace: (() -> Unit)? = null) {
-    val context = androidx.compose.ui.platform.LocalContext.current
+private fun AppMenu(vm: MobileViewModel, thread: CodexThread? = null) {
     var expanded by remember { mutableStateOf(false) }
-    var workspaceDialog by remember { mutableStateOf(false) }
-    var globalInstructionsDialog by remember { mutableStateOf(false) }
-    var backgroundConnectionDialog by remember { mutableStateOf(false) }
-    var modelRouteDialog by remember { mutableStateOf(false) }
-    var modelProvidersDialog by remember { mutableStateOf(false) }
-    var fontSettingsDialog by rememberSaveable { mutableStateOf(false) }
+    val openSettings = LocalOpenSettings.current
     var renameDialog by remember(thread?.id) { mutableStateOf(false) }
     var titleDraft by remember(thread?.id) { mutableStateOf(thread?.title.orEmpty()) }
     Box {
         PendingRequestMenuButton(requestCount = vm.requests.size, onClick = { expanded = true }) {
-            LineIcon("more", Modifier.size(20.dp))
+            LineIcon("more", Modifier.size(20.dp), ChatPalette.secondary)
         }
         DropdownMenu(expanded, { expanded = false }, shape = RoundedCornerShape(18.dp),
-            containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp,
-            shadowElevation = 8.dp, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+            containerColor = ChatPalette.control, tonalElevation = 0.dp,
+            shadowElevation = 0.dp, border = null) {
             if (vm.requests.isNotEmpty()) DropdownMenuItem(text = { Text("待处理问答与审批 · ${vm.requests.size}") },
                 onClick = { expanded = false; vm.openPendingRequest() })
             if (thread != null) DropdownMenuItem(leadingIcon = { LineIcon("edit") }, text = { Text("修改对话名称") }, enabled = true,
                 onClick = { expanded = false; titleDraft = thread.title; renameDialog = true })
-            if (openWorkspace != null) DropdownMenuItem(leadingIcon = { LineIcon("folder") }, text = { Text("工作区") },
-                onClick = { expanded = false; openWorkspace() })
             DropdownMenuItem(leadingIcon = { LineIcon("refresh") }, text = { Text("刷新") }, enabled = vm.connected && !vm.operationPending("刷新对话", null), onClick = { expanded = false; vm.refresh() })
-            DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("工作区与权限") }, enabled = true, onClick = { expanded = false; workspaceDialog = true })
-            DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("后台连接设置") }, onClick = { expanded = false; backgroundConnectionDialog = true })
-            DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("模型网络路线") }, enabled = vm.connected, onClick = { expanded = false; modelRouteDialog = true; vm.changeModelRoute("status") })
-            DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("模型供应商") }, enabled = vm.connected,
-                onClick = { expanded = false; modelProvidersDialog = true; vm.refreshModelProviders() })
-            DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("字体设置") }, onClick = { expanded = false; fontSettingsDialog = true })
-            DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("任务通知设置") }, onClick = {
-                expanded = false
-                runCatching { context.startActivity(TaskNotifications.settingsIntent(context)) }
-                    .onFailure { vm.error = "无法打开通知设置，请在手机系统设置中开启 Andri 的通知和横幅提醒。" }
-            })
-            DropdownMenuItem(leadingIcon = { LineIcon("file") }, text = { Text("全局指令") }, onClick = { expanded = false; globalInstructionsDialog = true; if (vm.globalInstructionsDocument == null) vm.loadGlobalInstructions() })
-            DropdownMenuItem(leadingIcon = { LineIcon("download") }, text = { Text("检查更新 · v" + BuildConfig.VERSION_NAME) }, onClick = { expanded = false; vm.openUpdates() })
-            DropdownMenuItem(leadingIcon = { LineIcon("history") }, text = { Text("历史版本与恢复下载") }, onClick = { expanded = false; vm.openHistory() })
+            DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("设置") }, onClick = { expanded = false; openSettings() })
             DropdownMenuItem(leadingIcon = { LineIcon("close", color = MaterialTheme.colorScheme.error) },
                 text = { Text("断开服务器", color = MaterialTheme.colorScheme.error) }, enabled = true, onClick = { expanded = false; vm.disconnect() })
+            DropdownMenuItem(leadingIcon = { LineIcon("close", color = MaterialTheme.colorScheme.error) },
+                text = { Text("退出账号", color = MaterialTheme.colorScheme.error) }, enabled = !vm.authBusy,
+                onClick = { expanded = false; vm.logout() })
         }
     }
     if (renameDialog && thread != null) AlertDialog(
         onDismissRequest = { renameDialog = false },
         shape = RoundedCornerShape(16.dp),
         containerColor = MaterialTheme.colorScheme.surface,
-        title = { Text("修改对话名称", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+        title = { Text("修改对话名称", fontSize = 16.sp, fontWeight = FontWeight.Medium) },
         text = {
             OutlinedTextField(titleDraft, { titleDraft = it.take(120) }, modifier = Modifier.fillMaxWidth(),
                 singleLine = true, label = { Text("对话名称") }, shape = RoundedCornerShape(12.dp))
@@ -847,28 +1094,6 @@ private fun AppMenu(vm: MobileViewModel, thread: CodexThread? = null, openWorksp
         },
         dismissButton = { TextButton(onClick = { renameDialog = false }, enabled = true) { Text("取消") } }
     )
-    if (workspaceDialog) ExecutionSettingsDialog(vm) { workspaceDialog = false }
-    if (backgroundConnectionDialog) BackgroundConnectionSettingsDialog { backgroundConnectionDialog = false }
-    if (modelRouteDialog) ModelRouteDialog(vm) { modelRouteDialog = false }
-    if (modelProvidersDialog) ModelProvidersDialog(vm) { modelProvidersDialog = false }
-    if (fontSettingsDialog) FontSettingsDialog { fontSettingsDialog = false }
-    if (globalInstructionsDialog) GlobalInstructionsDialog(vm) { globalInstructionsDialog = false }
-}
-
-@Composable
-private fun AddContextDialog(vm: MobileViewModel, onDismiss: () -> Unit) {
-    var text by rememberSaveable { mutableStateOf("") }
-    var title by rememberSaveable { mutableStateOf("") }
-    var error by remember { mutableStateOf("") }
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("添加网页或文字") },
-        text = { Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(title, { title = it }, label = { Text("名称（可选）") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-            OutlinedTextField(text, { text = it }, label = { Text("链接或文字") }, modifier = Modifier.fillMaxWidth(), minLines = 3)
-            if (error.isNotBlank()) Text(error, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
-        } }, confirmButton = { TextButton({
-            runCatching { vm.importSharedText(text, title) }.onSuccess { onDismiss() }
-                .onFailure { error = it.message ?: "添加失败，请重试" }
-        }, enabled = text.isNotBlank()) { Text("添加") } }, dismissButton = { TextButton(onDismiss) { Text("取消") } })
 }
 
 @Composable
@@ -1148,8 +1373,8 @@ private fun WorkspaceBrowser(
 
     Column(modifier.fillMaxSize().clipToBounds()) {
         Surface(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-            shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+            shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.background,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (browserOpened) IconButton({ pageView.goBack() }, enabled = canGoBack,
                     modifier = Modifier.semantics { contentDescription = "返回上一网页" }) { LineIcon("back", Modifier.size(18.dp)) }
@@ -1231,13 +1456,12 @@ private fun ContextAction(title: String, detail: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun GlobalInstructionsDialog(vm: MobileViewModel, dismiss: () -> Unit) {
+internal fun GlobalInstructionsPage(vm: MobileViewModel, dismiss: () -> Unit) {
     val document = vm.globalInstructionsDocument
-    AlertDialog(onDismissRequest = dismiss, shape = RoundedCornerShape(28.dp),
-        containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp,
-        title = { Text("全局指令") },
+    SettingsDetail(onDismissRequest = dismiss,
+        title = "全局指令",
         text = {
-            Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 MutedText("统一设置回答习惯和工作要求，适用于此服务器账号下的新对话。已有任务不会重启。")
                 if (vm.globalInstructionsBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 document?.let {
@@ -1247,7 +1471,7 @@ private fun GlobalInstructionsDialog(vm: MobileViewModel, dismiss: () -> Unit) {
                         modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp, max = 280.dp),
                         enabled = true, label = { Text("给助手的长期要求") },
                         placeholder = { Text("例如：默认使用中文；修改前先阅读相关代码。") },
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp), shape = RoundedCornerShape(16.dp))
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp), shape = RoundedCornerShape(16.dp), colors = settingsFieldColors())
                     MutedText("保存前会检查其他修改，并备份已有指令。最多 32 KiB。")
                 }
                 if (vm.globalInstructionsError.isNotBlank()) {
@@ -1258,123 +1482,7 @@ private fun GlobalInstructionsDialog(vm: MobileViewModel, dismiss: () -> Unit) {
             }
         },
         confirmButton = { TextButton(vm::saveGlobalInstructions, enabled = !vm.globalInstructionsBusy && document != null &&
-            vm.globalInstructionsDraft != document.content) { ActionLabel("save", if (vm.globalInstructionsBusy) "处理中…" else "保存") } },
-        dismissButton = { TextButton(dismiss) { ActionLabel(null, "关闭") } })
-}
-
-@Composable
-private fun ExecutionSettingsDialog(vm: MobileViewModel, dismiss: () -> Unit) {
-    val dialogScope = rememberCoroutineScope()
-    val original = vm.currentExecution
-    val root = WORKSPACE_ROOT
-    var path by remember { mutableStateOf(if (original.cwd.trimEnd('/') == "/home/ubuntu") root else original.cwd) }
-    var mode by remember { mutableStateOf(original.mode) }
-    var effort by remember { mutableStateOf(original.effort) }
-    var selectedFile by remember { mutableStateOf<String?>(null) }
-    var creatingFolder by remember { mutableStateOf(false) }
-    var folderName by remember { mutableStateOf("") }
-    val active = vm.activeId
-    val locked = active != null && (active in vm.running || active in vm.sending)
-    LaunchedEffect(Unit) { vm.browseWorkspace(root) }
-    AlertDialog(onDismissRequest = dismiss, shape = RoundedCornerShape(16.dp),
-        containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp,
-        title = { Text("工作区与权限") },
-        text = {
-            Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                MutedText(if (active == null) "新对话的默认设置" else "只应用到当前对话")
-                Text("项目归属：${projectNameForPath(path)}（根据所选工作区自动设置）",
-                    fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
-                Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(14.dp)) {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        LineIcon("folder", Modifier.size(18.dp), MaterialTheme.colorScheme.primary)
-                        Text(vm.workspaceListing?.path ?: root, Modifier.weight(1f), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        TextButton({ vm.browseWorkspace(root) }, enabled = vm.connected && root != (vm.workspaceListing?.path ?: root), contentPadding = PaddingValues(horizontal = 6.dp)) { ActionLabel("folder", "根目录") }
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton({ path = vm.workspaceListing?.path ?: path; selectedFile = null }, enabled = vm.workspaceListing != null) { ActionLabel("check", "选择此目录") }
-                    TextButton({ creatingFolder = !creatingFolder; folderName = "" }, enabled = !vm.workspaceCreating) { ActionLabel(if (creatingFolder) "close" else "folder-plus", if (creatingFolder) "取消新建" else "新建项目") }
-                }
-                if (creatingFolder) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(folderName, { folderName = it }, Modifier.weight(1f), singleLine = true, enabled = vm.connected,
-                        label = { Text("新项目文件夹名称") }, textStyle = MaterialTheme.typography.bodySmall)
-                    TextButton({
-                        val selectedAtStart = path
-                        val nameAtStart = folderName
-                        vm.createWorkspaceFolder(nameAtStart) { created ->
-                            if (dialogScope.isActive && path == selectedAtStart && folderName == nameAtStart) {
-                                path = created
-                                selectedFile = null
-                                creatingFolder = false
-                            }
-                        }
-                    },
-                        enabled = vm.connected && !vm.workspaceCreating && folderName.isNotBlank()) { ActionLabel("folder-plus", "创建") }
-                }
-                if (vm.workspaceBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                vm.workspaceListing?.let { listing ->
-                    Text("工作区内容", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    TextButton({ vm.browseWorkspace(listing.path.substringBeforeLast('/').ifBlank { "/" }) }, enabled = vm.connected && listing.path != "/") { ActionLabel("arrow-up", "上一级") }
-                    Column(Modifier.heightIn(max = 190.dp).verticalScroll(rememberScrollState())) {
-                        if (listing.children.isEmpty() && listing.files.isEmpty()) MutedText("此目录为空，可以直接新建项目")
-                        listing.children.forEach { child ->
-                            val childPath = listing.path.trimEnd('/') + "/" + child
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                TextButton({ vm.browseWorkspace(childPath) }, enabled = vm.connected, modifier = Modifier.weight(1f),
-                                    contentPadding = PaddingValues(horizontal = 8.dp)) {
-                                    LineIcon("folder", Modifier.size(17.dp), MaterialTheme.colorScheme.primary)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(child, Modifier.fillMaxWidth(), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                                TextButton({ path = childPath; selectedFile = null }, enabled = vm.connected, contentPadding = PaddingValues(horizontal = 6.dp)) { ActionLabel(if (path == childPath) "check" else "folder", if (path == childPath) "已选择" else "选择") }
-                            }
-                        }
-                        listing.files.forEach { file ->
-                            TextButton({ path = listing.path; selectedFile = file }, enabled = vm.connected, modifier = Modifier.fillMaxWidth(),
-                                contentPadding = PaddingValues(horizontal = 8.dp)) {
-                                LineIcon("file", Modifier.size(17.dp), MaterialTheme.colorScheme.onSurfaceVariant)
-                                Spacer(Modifier.width(8.dp))
-                                Text(file, Modifier.fillMaxWidth(), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
-                }
-                Text("已选工作区：$path", fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
-                selectedFile?.let { MutedText("已选择文件：$it\r\n将使用它所在的目录作为工作区") }
-                HorizontalDivider()
-                Text("执行模式", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                ExecutionMode.entries.forEach { option ->
-                    Surface(onClick = { mode = option }, enabled = vm.connected, shape = RoundedCornerShape(12.dp),
-                        color = if (mode == option) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent) {
-                        Row(Modifier.fillMaxWidth().padding(end = 8.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                            RadioButton(mode == option, onClick = null, modifier = Modifier.padding(12.dp))
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(option.label, fontSize = 14.sp)
-                                Text(option.description, fontSize = 12.sp, lineHeight = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                    }
-                }
-                val effortOptions = vm.reasoningEfforts(vm.model)
-                ReasoningEffortSlider(effort, effortOptions, vm.model, true) { effort = it }
-                if (locked || (active != null && vm.hasPendingExecution(active))) MutedText("当前任务继续使用原设置；保存后从下一次发送或排队任务启动时生效。")
-            }
-        },
-        confirmButton = {
-            Column(horizontalAlignment = Alignment.End) {
-                if (vm.workspaceError.isNotBlank()) Text(vm.workspaceError, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
-                if (vm.workspaceStatus.isNotBlank()) MutedText(vm.workspaceStatus)
-                TextButton({
-                    val submitted = ExecutionOptions(path.trim(), mode, effort)
-                    vm.saveExecution(submitted) {
-                        if (dialogScope.isActive && vm.activeId == active && submitted == ExecutionOptions(path.trim(), mode, effort)) dismiss()
-                    }
-                },
-                    enabled = vm.connected && (active ?: "__defaults__") !in vm.executionSaving && path.startsWith("/")) { ActionLabel("save", if ((active ?: "__defaults__") in vm.executionSaving) "保存中…" else "保存到下次执行") }
-            }
-        },
-        dismissButton = { TextButton(dismiss) { ActionLabel(null, "取消") } })
+            vm.globalInstructionsDraft != document.content) { ActionLabel("save", if (vm.globalInstructionsBusy) "处理中…" else "保存") } })
 }
 
 private fun reasoningEffortLabel(value: String): String = when (value) {
@@ -1389,18 +1497,22 @@ private fun reasoningEffortLabel(value: String): String = when (value) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ReasoningEffortSlider(value: String, options: List<String>, model: String, enabled: Boolean, onChange: (String) -> Unit) {
-    val index = options.indexOf(value).coerceAtLeast(0)
+private fun ReasoningEffortSlider(value: String, options: List<String>, model: String, enabled: Boolean,
+    onChange: (String) -> Unit, modelPicker: (@Composable () -> Unit)? = null) {
+    val choices = options.ifEmpty { listOf(value) }
+    val index = choices.indexOf(value).coerceAtLeast(0)
+    val lastStep = choices.lastIndex.coerceAtLeast(1)
+    val adjustable = enabled && choices.size > 1
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val dragging by interaction.collectIsDraggedAsState()
-    var position by remember(model, options) { mutableFloatStateOf(index.toFloat()) }
+    var position by remember(model, choices) { mutableFloatStateOf(index.toFloat()) }
     val visualPosition by animateFloatAsState(if (dragging) position else index.toFloat(),
         animationSpec = if (dragging) snap() else tween(220, easing = FastOutSlowInEasing), label = "effort-position")
     val thumbScale by animateFloatAsState(if (dragging) 1.08f else 1f, tween(120), label = "effort-thumb")
     fun selectPosition(target: Float) {
-        position = target.coerceIn(0f, options.lastIndex.toFloat())
-        onChange(options[position.roundToInt()])
+        position = target.coerceIn(0f, choices.lastIndex.toFloat())
+        onChange(choices[position.roundToInt()])
     }
     LaunchedEffect(index, dragging) { if (!dragging) position = index.toFloat() }
     Surface(shape = RoundedCornerShape(20.dp), color = colors.surface,
@@ -1409,14 +1521,15 @@ private fun ReasoningEffortSlider(value: String, options: List<String>, model: S
             Box(Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 44.dp, vertical = 7.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(reasoningEffortLabel(value), fontSize = 16.sp, lineHeight = 22.sp, fontWeight = FontWeight.Medium, color = colors.primary)
-                    Text(model, Modifier.padding(top = 2.dp), fontSize = 13.sp, lineHeight = 18.sp,
+                    if (modelPicker != null) modelPicker()
+                    else Text(model, Modifier.padding(top = 2.dp), fontSize = 13.sp, lineHeight = 18.sp,
                         color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                IconButton(onClick = { onChange(if ("medium" in options) "medium" else options.first()) },
-                    enabled = enabled, modifier = Modifier.align(Alignment.TopEnd).size(44.dp).semantics { contentDescription = "恢复默认推理强度" }) {
+                IconButton(onClick = { onChange(if ("medium" in choices) "medium" else choices.first()) },
+                    enabled = adjustable, modifier = Modifier.align(Alignment.TopEnd).size(44.dp).semantics { contentDescription = "恢复默认推理强度" }) {
                     Canvas(Modifier.size(18.dp)) {
                         val unit = size.width / 24f
-                        val color = colors.onSurfaceVariant.copy(alpha = if (enabled) 1f else .45f)
+                        val color = colors.onSurfaceVariant.copy(alpha = if (adjustable) 1f else .45f)
                         drawArc(color, 215f, 300f, false, Offset(5f * unit, 5f * unit),
                             androidx.compose.ui.geometry.Size(14f * unit, 14f * unit), style = Stroke(1.5f * unit, cap = StrokeCap.Round))
                         drawPath(Path().apply { moveTo(4f * unit, 9f * unit); lineTo(4f * unit, 4f * unit); lineTo(9f * unit, 4f * unit) },
@@ -1426,42 +1539,42 @@ private fun ReasoningEffortSlider(value: String, options: List<String>, model: S
             }
             Slider(value = visualPosition, onValueChange = ::selectPosition,
                 onValueChangeFinished = { position = index.toFloat() }, interactionSource = interaction,
-                valueRange = 0f..options.lastIndex.toFloat(), enabled = enabled,
+                valueRange = 0f..lastStep.toFloat(), enabled = adjustable,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).onPreviewKeyEvent { event ->
-                    if (!enabled || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    if (!adjustable || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                     val target = when (event.key) {
                         Key.DirectionRight, Key.DirectionUp -> index + 1
                         Key.DirectionLeft, Key.DirectionDown -> index - 1
                         Key.MoveHome -> 0
-                        Key.MoveEnd -> options.lastIndex
+                        Key.MoveEnd -> choices.lastIndex
                         else -> return@onPreviewKeyEvent false
                     }
                     selectPosition(target.toFloat()); true
                 }.semantics {
                     contentDescription = "模型推理强度滑块"
                     stateDescription = reasoningEffortLabel(value)
-                    progressBarRangeInfo = ProgressBarRangeInfo(index.toFloat(), 0f..options.lastIndex.toFloat(), options.size - 2)
+                    progressBarRangeInfo = ProgressBarRangeInfo(index.toFloat(), 0f..choices.lastIndex.toFloat(), (choices.size - 2).coerceAtLeast(0))
                     setProgress { target ->
-                        if (!enabled) false else { selectPosition(target.roundToInt().toFloat()); true }
+                        if (!adjustable) false else { selectPosition(target.roundToInt().toFloat()); true }
                     }
                 },
                 thumb = {
                     Box(Modifier.size(34.dp).graphicsLayer {
-                        alpha = if (enabled) 1f else .45f
+                        alpha = if (adjustable) 1f else .45f
                         scaleX = thumbScale; scaleY = thumbScale
                     }
                         .shadow(2.dp, CircleShape).background(colors.surface, CircleShape)
                         .border(1.dp, Color(0xFFF0EEEB), CircleShape))
                 },
                 track = {
-                    Canvas(Modifier.fillMaxWidth().height(30.dp).graphicsLayer { alpha = if (enabled) 1f else .45f }) {
+                    Canvas(Modifier.fillMaxWidth().height(30.dp).graphicsLayer { alpha = if (adjustable) 1f else .45f }) {
                         val centerY = size.height / 2f
                         drawLine(Color(0xFFF0E8E1), Offset(0f, centerY), Offset(size.width, centerY), size.height, StrokeCap.Round)
                         drawLine(Color(0xFFB88365),
-                            Offset(0f, centerY), Offset(size.width * visualPosition / options.lastIndex, centerY), size.height, StrokeCap.Round)
-                        options.indices.forEach { tick ->
+                            Offset(0f, centerY), Offset(size.width * visualPosition / lastStep, centerY), size.height, StrokeCap.Round)
+                        choices.indices.forEach { tick ->
                             drawCircle(if (tick <= visualPosition) Color(0xFFE4C8B6) else Color(0xFFC3B3A7), 2.5.dp.toPx(),
-                                Offset(size.width * tick / options.lastIndex, centerY))
+                                Offset(size.width * tick / lastStep, centerY))
                         }
                     }
                 })
@@ -1474,10 +1587,12 @@ private fun ModelPicker(vm: MobileViewModel, enabled: Boolean = true) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         Surface(onClick = { expanded = true }, enabled = enabled, shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant) {
-            Row(Modifier.padding(horizontal = 12.dp).heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(vm.model, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            modifier = Modifier.semantics { contentDescription = "选择模型，当前为 ${vm.model}" },
+            color = Color.Transparent) {
+            Row(Modifier.padding(horizontal = 4.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(vm.model, Modifier.weight(1f, fill = false), fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text("⌄", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -1616,7 +1731,7 @@ private fun ThreadSidebar(vm: MobileViewModel, activeId: String, onSelect: (Stri
                                 else -> LineIcon("chat", Modifier.size(17.dp), MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Text(item.title, Modifier.weight(1f), fontSize = 13.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
                                 maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = 18.sp)
                             if (vm.isPinned(item.id)) LineIcon("pin", Modifier.size(13.dp), MaterialTheme.colorScheme.primary)
                         }
@@ -1674,7 +1789,7 @@ private fun EmptyChatScreen(vm: MobileViewModel) {
                         }
                     } else {
                         Text("开始新对话", fontSize = 23.sp, lineHeight = 32.sp,
-                            fontWeight = FontWeight.Medium, fontFamily = LocalAppFont.current.headingFontFamily,
+                            fontWeight = FontWeight.Medium, fontFamily = FontFamily.Serif,
                             color = MaterialTheme.colorScheme.onSurface)
                         Button(onClick = vm::newThread,
                             enabled = vm.connected && !vm.operationPending("新建对话", null),
@@ -1708,7 +1823,7 @@ private fun ThreadLoadingScreen(vm: MobileViewModel) {
         Row(Modifier.padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
             IconButton(vm::back, modifier = Modifier.semantics { contentDescription = "返回对话列表" }) { LineIcon("back") }
-            Text("对话", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Text("对话", fontSize = 17.sp, fontWeight = FontWeight.Medium)
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1726,7 +1841,7 @@ private fun ThreadLoadingScreen(vm: MobileViewModel) {
     }
 }
 
-private val LocalMessageNavigation = staticCompositionLocalOf<((Float, Float, Float) -> (() -> Unit)?)?> { null }
+internal val LocalMessageNavigation = staticCompositionLocalOf<((Float, Float, Float) -> (() -> Unit)?)?> { null }
 
 // Allow horizontal swipes to begin over clickable content too. Vertical scrolling still
 // wins through touch slop cancellation, and taps remain with their child.
@@ -1763,9 +1878,13 @@ private fun Modifier.pageNavigationSwipe(enabled: Boolean = true,
 }
 
 @Composable
-private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boolean, openWorkspace: () -> Unit,
-    onOpenWorkspaceLink: (String, String) -> Unit, addImage: () -> Unit, addVideo: () -> Unit, addFiles: () -> Unit) {
+internal fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boolean, openWorkspace: () -> Unit,
+    onOpenWorkspaceLink: (String, String) -> Unit, addImage: () -> Unit, addFiles: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val reducedMotion = rememberChatReducedMotion()
+    val chatPalette = rememberMarkdownTheme()
+    val chatColors = chatPalette.chatColorScheme(LightColors)
+    val markdownDensity = LocalDensity.current.density
     val sidebarState = rememberDrawerState(DrawerValue.Closed)
     val sidebarScope = rememberCoroutineScope()
     val running = thread.id in vm.running
@@ -1794,18 +1913,42 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
             line to key
         }
     }
+    val toolNumbers = remember(messages) {
+        var next = 1
+        var turn = ""
+        messages.associate { row ->
+            if (row.role == "user" || (row.turnId.isNotBlank() && row.turnId != turn)) next = 1
+            if (row.turnId.isNotBlank()) turn = row.turnId
+            val start = next
+            next += row.processItems.ifEmpty { listOf(row) }.count(::isToolStep)
+            row.id to start
+        }
+    }
     val sending = thread.id in vm.sending
     val queueSubmitting = thread.id in vm.queueSubmitting
     val hasActiveProcessRecord = messages.any {
         it.role == "thought" && it.turnId == activeTurnId && it.status == "inProgress"
     }
     val list = rememberLazyListState()
-    val headerHazeState = rememberFrostedBackdropState()
+    val userDragging by list.interactionSource.collectIsDraggedAsState()
+    // WebViews and image views need their normal window drawing path. Recording the entire
+    // chat into Haze's GraphicsLayer makes native interop content depend on off-screen capture.
+    val headerHazeState = rememberFrostedBackdropState(allowContentCapture = false)
+    val markdownReaders = remember(context, thread.id, vm) { MarkdownReaderStore() }
+    DisposableEffect(markdownReaders) { onDispose { markdownReaders.close() } }
     var headerHeight by remember { mutableStateOf(60.dp) }
     var expanded by rememberSaveable(thread.id) { mutableStateOf(true) }
     var focusComposer by rememberSaveable(thread.id) { mutableStateOf(messages.isEmpty()) }
     var composerHeight by remember { mutableStateOf(64.dp) }
     val density = LocalDensity.current
+    val composerShake = remember(thread.id) { Animatable(0f) }
+    var sendNudge by remember(thread.id) { mutableIntStateOf(0) }
+    LaunchedEffect(sendNudge, reducedMotion) {
+        if (sendNudge > 0 && !reducedMotion) {
+            composerShake.snapTo(0f)
+            composerShake.animateTo(0f, chatShakeSpec())
+        }
+    }
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = remember { FocusRequester() }
     val draft = vm.drafts[thread.id].orEmpty()
@@ -1823,7 +1966,7 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
     val imageAttachments = vm.imageAttachments[thread.id].orEmpty()
     val videoAttachment = vm.videoAttachments[thread.id]
     val sharedFiles = vm.sharedFilesFor(thread.id)
-    var addingContext by rememberSaveable(thread.id) { mutableStateOf(false) }
+    var executionSettings by rememberSaveable(thread.id) { mutableStateOf(false) }
     val references = vm.contextFor(thread.id)
     val mentionCursor = composerValue.selection.start.coerceIn(0, composerValue.text.length)
     val detectedMentionAt = if (composerValue.selection.collapsed) composerValue.text.lastIndexOf('@', (mentionCursor - 1).coerceAtLeast(0))
@@ -1845,7 +1988,7 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
                     styled.addStyle(SpanStyle(
                         color = mentionColor,
                         background = mentionBackground,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.Medium
                     ), match.range.first, match.range.last + 1)
                 }
             }
@@ -1871,12 +2014,15 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
         focus.requestFocus()
         keyboard?.show()
     }
+    var pendingChatLink by rememberSaveable(thread.id) { mutableStateOf<String?>(null) }
     fun openChatLink(url: String) {
         focusComposer = false
         keyboard?.hide()
-        onOpenWorkspaceLink(url, thread.cwd.ifBlank { vm.cwd })
+        if (markdownLinkNeedsConfirmation(url, thread.cwd.ifBlank { vm.cwd })) pendingChatLink = url
+        else onOpenWorkspaceLink(url, thread.cwd.ifBlank { vm.cwd })
     }
     var leftBottom by rememberSaveable(thread.id) { mutableStateOf(false) }
+    var markdownLayoutRevision by remember(thread.id) { mutableIntStateOf(0) }
     fun collapse() { expanded = false; focusComposer = false; keyboard?.hide() }
     BackHandler(isActive) {
         if (expanded) collapse() else sidebarScope.launch { sidebarState.open() }
@@ -1891,22 +2037,49 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
     }
     LaunchedEffect(list) {
         snapshotFlow {
-            Triple(list.isScrollInProgress, list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0, expanded)
-        }.collect { (scrolling, atBottom, isExpanded) ->
-            if (scrolling && !atBottom) {
-                leftBottom = true
-                if (isExpanded) collapse()
-            } else if (!scrolling && atBottom && leftBottom) {
-                leftBottom = false
-                focusComposer = false
-                expanded = true
-            }
+            Triple(userDragging, list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0, list.isScrollInProgress)
+        }.collect { (dragging, atBottom, scrolling) ->
+            leftBottom = chatReadingHistory(leftBottom, dragging, atBottom, scrolling)
         }
     }
+    var hasUnseenMessages by remember(thread.id) { mutableStateOf(false) }
+    LaunchedEffect(list) {
+        snapshotFlow { list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0 }
+            .collect { if (it) hasUnseenMessages = false }
+    }
+    val latestMessageRevision = messages.lastOrNull()?.let { "${it.id}:${it.text.length}:${it.processItems.hashCode()}:${it.status}" }
+    // One non-animated positioning path for streamed text, inserted rows and measured heights.
+    // Animating on every delta fights remeasurement and used to mark our own scroll as history reading.
+    LaunchedEffect(latestMessageRevision, messages.size, markdownLayoutRevision, composerHeight, expanded, leftBottom,
+        list.isScrollInProgress) {
+        if (!leftBottom && !list.isScrollInProgress &&
+            (list.firstVisibleItemIndex != 0 || list.firstVisibleItemScrollOffset != 0)) {
+            list.scrollToItem(0)
+        }
+    }
+    LaunchedEffect(latestMessageRevision, messages.size) {
+        if (leftBottom) hasUnseenMessages = true
+    }
+    CompositionLocalProvider(LocalReduceMotion provides reducedMotion, LocalMarkdownChatTheme provides chatPalette,
+        LocalMarkdownReaderStore provides markdownReaders,
+        LocalMarkdownFollowBottom provides !leftBottom,
+        LocalMarkdownOnAnchorNavigation provides { leftBottom = true },
+        LocalMarkdownLayoutCorrection provides { delta ->
+            if (!leftBottom) markdownLayoutRevision++
+            else if (delta != 0f) sidebarScope.launch {
+                if (!list.isScrollInProgress) {
+                    list.scrollBy(-delta * markdownDensity)
+                }
+            }
+        }) {
+    MaterialTheme(colorScheme = chatColors, typography = MaterialTheme.typography.copy(
+        bodyLarge = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Normal),
+        bodyMedium = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Normal),
+        labelLarge = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium))) {
     ModalNavigationDrawer(
         drawerState = sidebarState,
         gesturesEnabled = sidebarState.isOpen,
-        scrimColor = Color(0x66000000),
+        scrimColor = chatPalette.text.copy(alpha = .4f),
         drawerContent = {
             ThreadSidebar(vm, thread.id,
                 onSelect = { id ->
@@ -1931,43 +2104,45 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
         }
     }
     CompositionLocalProvider(LocalMessageNavigation provides swipeTarget.takeIf { isActive && sidebarState.isClosed }) {
-    Column(Modifier.fillMaxSize()
+    Column(Modifier.fillMaxSize().background(chatPalette.page)
         .pageNavigationSwipe(isActive && sidebarState.isClosed, swipeTarget)) {
-        ErrorText(vm.error)
         val requestsForDialog = vm.requests.filterNot { request ->
             request.text("method") == "item/tool/requestUserInput" &&
                 request.optJSONObject("params")?.text("threadId") == thread.id
         }
         val queuedTasks = vm.queuedTasks[thread.id].orEmpty()
         var queueExpanded by rememberSaveable(thread.id) { mutableStateOf(false) }
-        if (queuedTasks.isNotEmpty()) Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
-            val needsConfirmation = queuedTasks.any { !it.autoStartAllowed }
-            TextButton({ queueExpanded = !queueExpanded }) {
-                ActionLabel(if (queueExpanded) "chevron-up" else "history",
-                    "${queuedTasks.size} 条排队消息" + if (needsConfirmation) " · 需确认" else "", fontSize = 12.sp)
-            }
-            AnimatedVisibility(queueExpanded) {
-                Column(Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState())) {
-                    queuedTasks.forEachIndexed { index, task ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(task.prompt, Modifier.weight(1f), fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            if (!task.autoStartAllowed) TextButton({ vm.startQueuedTask(task.id) }, enabled = index == 0 && !running) { Text("确认启动") }
-                            IconButton({ vm.removeQueuedTask(task.id) }, enabled = task.id !in vm.removingQueuedTasks,
-                                modifier = Modifier.semantics { contentDescription = "移除排队消息" }) {
-                                if (task.id in vm.removingQueuedTasks) SmallProgress("正在移除") else LineIcon("close", Modifier.size(18.dp))
-                            }
-                        }
-                    }
-                }
-            }
-        }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(Modifier.fillMaxSize().frostedSource(headerHazeState), state = list, reverseLayout = true,
-                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = headerHeight + 12.dp, bottom = 20.dp),
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = headerHeight + 12.dp, bottom = 20.dp),
                 verticalArrangement = Arrangement.Bottom) {
                 // reverseLayout places the first item at the physical bottom. Keep a real
                 // spacer here so the last message clears the floating composer.
                 item("chatBottom") { Spacer(Modifier.height(chatBottomInset(composerHeight.value, expanded).dp)) }
+                item("chatNotices") {
+                    ErrorText(vm.error)
+                    if (queuedTasks.isNotEmpty()) Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
+                        val needsConfirmation = queuedTasks.any { !it.autoStartAllowed }
+                        TextButton({ queueExpanded = !queueExpanded }) {
+                            ActionLabel(if (queueExpanded) "chevron-up" else "history",
+                                "${queuedTasks.size} 条排队消息" + if (needsConfirmation) " · 需确认" else "", fontSize = 12.sp)
+                        }
+                        AnimatedVisibility(queueExpanded) {
+                            Column(Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState())) {
+                                queuedTasks.forEachIndexed { index, task ->
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(task.prompt, Modifier.weight(1f), fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        if (!task.autoStartAllowed) TextButton({ vm.startQueuedTask(task.id) }, enabled = index == 0 && !running) { Text("确认启动") }
+                                        IconButton({ vm.removeQueuedTask(task.id) }, enabled = task.id !in vm.removingQueuedTasks,
+                                            modifier = Modifier.semantics { contentDescription = "移除排队消息" }) {
+                                            if (task.id in vm.removingQueuedTasks) SmallProgress("正在移除") else LineIcon("close", Modifier.size(18.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 item("chatActivity") {
                     val progressLabel = chatBottomProgressLabel(sending, queueSubmitting, running,
                         hasActiveProcessRecord, vm.activity[thread.id].orEmpty())
@@ -1981,30 +2156,56 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
                     }
                 }
                 items(keyedMessages, key = { it.second }) { (line, _) ->
-                    Column(Modifier.animateItem(
-                        fadeInSpec = tween(190), placementSpec = tween(230, easing = FastOutSlowInEasing),
-                        fadeOutSpec = tween(130)).fillMaxWidth().padding(top = 24.dp)) {
+                    // Live row heights change frequently; placement/entrance animations make
+                    // adjacent rows drift and can briefly hide a newly composed final answer.
+                    val rowTop = when {
+                        line.role == "assistant" && line.phase == "commentary" -> 10.dp
+                        line.role == "thought" || isToolStep(line) -> 8.dp
+                        else -> 16.dp
+                    }
+                    Column(Modifier.fillMaxWidth().padding(top = rowTop)) {
                         when (line.role) {
                             "error" -> TimelineError(line)
                             "errorGroup" -> TimelineErrorGroup(line)
                             "monitor" -> MonitorFollowupRecord(line, thread, vm, running && line.turnId == monitorActiveTurnId, ::openChatLink)
-                            "thought" -> TimelineOutput(line, vm, ::openChatLink)
-                            "tool", "request" -> TimelineOutput(line, vm, ::openChatLink)
+                            "thought" -> Box(Modifier.fillMaxWidth()) { TimelineOutput(line, vm, ::openChatLink, toolNumbers[line.id] ?: 1) }
+                            "tool", "request" -> Box(Modifier.fillMaxWidth()) { TimelineOutput(line, vm, ::openChatLink, toolNumbers[line.id] ?: 1) }
                             "user" -> BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-                                Surface(Modifier.widthIn(max = maxWidth * 0.88f), color = Color(0xFFE6DCC8),
-                                    shape = RoundedCornerShape(16.dp, 16.dp, 5.dp, 16.dp),
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)) {
-                                    Column(Modifier.padding(horizontal = 17.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        val base = thread.cwd.ifBlank { vm.cwd }
-                                        val displayText = remember(line.text) { userMessageDisplayText(line.text) }
-                                        val sources = remember(displayText, line.images, base) { userMessageImageSources(displayText, line.images, base) }
-                                        if (displayText.isNotBlank()) ChatMarkdown(displayText, vm, base, ::openChatLink, excludedImages = sources.toSet())
-                                        if (sources.isNotEmpty()) ChatImageGallery(sources, vm, base, thumbnailSize = if (sources.size == 1) 112.dp else 76.dp)
+                                val base = thread.cwd.ifBlank { vm.cwd }
+                                val displayText = remember(line.text) { userMessageDisplayText(line.text) }
+                                val sources = remember(displayText, line.images, base) {
+                                    extraChatImageSources(displayText, userMessageImageSources(displayText, line.images, base), base)
+                                }
+                                val measurementText = remember(displayText, base) {
+                                    val bounded = visualizationPreviewLinks(displayText)
+                                    removePlainWorkspaceImagePaths(bounded, plainWorkspaceImagePaths(bounded, base), base)
+                                }
+                                val blocks = remember(measurementText) { userBubbleBlocks(measurementText) }
+                                val cardContent = remember(measurementText, base, blocks) {
+                                    blocks.wide || workspaceHtmlAttachments(measurementText, base).isNotEmpty() ||
+                                        audioAttachmentPaths(measurementText).isNotEmpty() ||
+                                        videoAttachmentPaths(measurementText).isNotEmpty() ||
+                                        markdownImageDestinations(measurementText).isNotEmpty()
+                                }
+                                val thumbnailSize = if (sources.size == 1) 112.dp else 76.dp
+                                val galleryWidth = if (sources.isEmpty()) 0.dp else
+                                    thumbnailSize * sources.size + 8.dp * (sources.size - 1)
+                                // Code controls need room even when the command itself is short.
+                                val codeWidth = if (blocks.code)
+                                    180.dp * LocalDensity.current.fontScale else 0.dp
+                                Surface(Modifier.widthIn(max = maxWidth * 0.78f).wrapContentWidth(Alignment.End)
+                                    .testTag("user-bubble:${line.id}"), color = chatPalette.userBubble,
+                                    shape = RoundedCornerShape(16.dp)) {
+                                    UserBubbleContent(measurementText, maxOf(galleryWidth, codeWidth), cardContent) {
+                                        if (displayText.isNotBlank()) ChatMarkdown(displayText, vm, base, ::openChatLink,
+                                            excludedImages = sources.toSet(), textSize = 16.sp, lineSpacing = 1.65f,
+                                            textColor = chatPalette.text)
+                                        if (sources.isNotEmpty()) ChatImageGallery(sources, vm, base, thumbnailSize = thumbnailSize)
                                     }
                                 }
                             }
                             else -> {
-                                SmoothAssistantMessage(line, vm, ::openChatLink,
+                                AssistantMessage(line, vm, ::openChatLink,
                                     canCopy = assistantReplyCanCopy(line, activeTurnId, running))
                                 if (line.questions.isNotEmpty()) AsyncQuestionCard(vm, line,
                                     line.id == latestQuestionId && !latestQuestionAnswered)
@@ -2018,8 +2219,8 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
                         exit = fadeOut(tween(140)) + shrinkVertically(tween(180))) {
                         Column(Modifier.padding(top = 40.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                             BrandMark(44)
-                            Text("把想法，\r\n变成下一步。", fontSize = 30.sp, lineHeight = 42.sp, fontWeight = FontWeight.SemiBold,
-                                letterSpacing = (-0.8).sp, fontFamily = LocalAppFont.current.headingFontFamily)
+                            Text("把想法，\r\n变成下一步。", fontSize = 30.sp, lineHeight = 42.sp, fontWeight = FontWeight.Medium,
+                                letterSpacing = (-0.8).sp, fontFamily = FontFamily.Serif)
                             Text("写下你想完成的事。\r\nAndri 会在服务器上与你一起处理。", fontSize = 14.sp, lineHeight = 23.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
@@ -2039,40 +2240,61 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
                     requestsForDialog.firstOrNull()?.let { vm.openPendingRequest(it.get("id").toString()) }
                 },
                 modifier = Modifier.align(Alignment.TopCenter).onSizeChanged {
-                    headerHeight = with(density) { it.height.toDp() }
+                    // The decorative fade overlaps messages without adding a blank strip.
+                    headerHeight = with(density) { it.height.toDp() } - ChatHeaderFadeHeight
                 }
             ) { AppMenu(vm, thread) }
+            androidx.compose.animation.AnimatedVisibility(leftBottom || hasUnseenMessages,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 14.dp, bottom = composerHeight + 30.dp),
+                enter = fadeIn(tween(180, easing = ChatMotionEasing)), exit = fadeOut(tween(180, easing = ChatMotionEasing))) {
+                Surface(onClick = { sidebarScope.launch {
+                    if (reducedMotion) list.scrollToItem(0) else list.animateScrollToItem(0)
+                    leftBottom = false; hasUnseenMessages = false
+                } }, modifier = Modifier.size(34.dp).chatPressFeedback().semantics { contentDescription = "回到底部" },
+                    shape = CircleShape, color = Color.Transparent) {
+                    Box(contentAlignment = Alignment.Center) {
+                        FrostedBackdrop(headerHazeState, chatPalette.page, Modifier.matchParentSize())
+                        LineIcon("arrow-down", Modifier.size(18.dp), chatPalette.secondary)
+                    }
+                }
+            }
             // Only the rounded surface receives input; there is no opaque rectangular footer.
-            Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 12.dp).padding(top = 18.dp, bottom = 18.dp)) {
+            Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 14.dp).padding(top = 18.dp, bottom = 18.dp)) {
                 androidx.compose.animation.AnimatedVisibility(!expanded, modifier = Modifier.align(Alignment.BottomStart),
-                    enter = fadeIn(tween(180)) + scaleIn(tween(220), initialScale = .88f),
-                    exit = fadeOut(tween(120)) + scaleOut(tween(180), targetScale = .88f)) {
+                    enter = if (reducedMotion) fadeIn(tween(80)) else fadeIn(tween(180)) + scaleIn(tween(260, easing = ChatMotionEasing), initialScale = .97f),
+                    exit = if (reducedMotion) fadeOut(tween(80)) else fadeOut(tween(180)) + scaleOut(tween(260, easing = ChatMotionEasing), targetScale = .97f)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Box {
-                        Surface(onClick = { focusComposer = true; expanded = true }, modifier = Modifier.size(56.dp)
+                        Surface(onClick = { focusComposer = true; expanded = true }, modifier = Modifier.size(34.dp).chatPressFeedback()
                             .semantics { contentDescription = "展开输入框" }, shape = CircleShape,
-                            color = MaterialTheme.colorScheme.primary,
-                            shadowElevation = 2.dp) {
-                            Box(contentAlignment = Alignment.Center) { LineIcon("north", Modifier.size(24.dp), MaterialTheme.colorScheme.onPrimary) }
+                            color = Color.Transparent) {
+                            Box(contentAlignment = Alignment.Center) {
+                                FrostedBackdrop(headerHazeState, chatPalette.page, Modifier.matchParentSize())
+                                LineIcon("north", Modifier.size(18.dp), chatPalette.secondary)
+                            }
                         }
-                        if (draft.isNotBlank() || imageAttachments.isNotEmpty() || videoAttachment != null || sharedFiles.isNotEmpty() || references.isNotEmpty()) Box(Modifier.align(Alignment.TopEnd).size(9.dp).background(MaterialTheme.colorScheme.surface, CircleShape))
+                        if (draft.isNotBlank() || imageAttachments.isNotEmpty() || videoAttachment != null || sharedFiles.isNotEmpty() || references.isNotEmpty()) Box(Modifier.align(Alignment.TopEnd).size(7.dp).background(chatPalette.muted, CircleShape))
                     }
                 }
                 }
                 androidx.compose.animation.AnimatedVisibility(expanded, modifier = Modifier.align(Alignment.BottomStart),
-                    enter = fadeIn(tween(180)) + slideInVertically(tween(240, easing = FastOutSlowInEasing)) { it / 4 },
-                    exit = fadeOut(tween(140)) + slideOutVertically(tween(200, easing = FastOutSlowInEasing)) { it / 4 }) {
-                Surface(Modifier.fillMaxWidth().onSizeChanged { composerHeight = with(density) { it.height.toDp() } }, shape = RoundedCornerShape(22.dp),
-                    color = MaterialTheme.colorScheme.surface, shadowElevation = 3.dp,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)) {
+                    enter = if (reducedMotion) fadeIn(tween(80)) else fadeIn(tween(180)) + slideInVertically(tween(260, easing = ChatMotionEasing)) { it / 4 },
+                    exit = if (reducedMotion) fadeOut(tween(80)) else fadeOut(tween(180)) + slideOutVertically(tween(260, easing = ChatMotionEasing)) { it / 4 }) {
+                // A single line is 24sp + 20dp text padding (at least the 44dp buttons),
+                // plus 12dp outer padding. Half that height makes exact semicircular ends.
+                // Keep this radius as more lines/attachments increase the surface height.
+                val composerRadius = (maxOf(44.dp, with(density) { 24.sp.toDp() } + 20.dp) + 12.dp) / 2
+                Surface(Modifier.fillMaxWidth().offset { IntOffset(with(density) { composerShake.value.dp.roundToPx() }, 0) }.onSizeChanged { composerHeight = with(density) { it.height.toDp() } }, shape = RoundedCornerShape(composerRadius), shadowElevation = .5.dp,
+                    border = BorderStroke(1.dp, Color(0xFF606060)), color = Color.White,
+                    contentColor = ChatPalette.text, tonalElevation = 0.dp) {
                     Column(Modifier.animateContentSize(tween(180)).padding(6.dp)) {
                         val attachmentCount = imageAttachments.size + (if (videoAttachment != null) 1 else 0) + sharedFiles.size + references.size
                         var attachmentsExpanded by rememberSaveable(thread.id) { mutableStateOf(false) }
                         if (attachmentCount > 0) {
                             TextButton({ attachmentsExpanded = !attachmentsExpanded }, Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 10.dp)) {
-                                LineIcon("paperclip", Modifier.size(17.dp))
-                                Text("附件与引用 · $attachmentCount 项", Modifier.weight(1f).padding(horizontal = 8.dp), fontSize = 12.sp)
-                                LineIcon(if (attachmentsExpanded) "chevron-up" else "chevron", Modifier.size(16.dp))
+                                LineIcon("paperclip", Modifier.size(17.dp), ChatPalette.secondary)
+                                Text("附件与引用 · $attachmentCount 项", Modifier.weight(1f).padding(horizontal = 8.dp), fontSize = 12.sp, color = ChatPalette.secondary)
+                                LineIcon(if (attachmentsExpanded) "chevron-up" else "chevron", Modifier.size(16.dp), ChatPalette.secondary)
                             }
                             AnimatedVisibility(attachmentsExpanded) {
                                 Column(Modifier.heightIn(max = 160.dp).verticalScroll(rememberScrollState())) {
@@ -2093,9 +2315,7 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
                             Surface(
                                 Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 4.dp),
                                 shape = RoundedCornerShape(13.dp),
-                                color = MaterialTheme.colorScheme.surface,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                shadowElevation = 3.dp
+                                color = MaterialTheme.colorScheme.surface
                             ) {
                                 Column(Modifier.heightIn(max = 184.dp).verticalScroll(rememberScrollState()).padding(5.dp)) {
                                     imageMentionOptions.forEach { (index, image) ->
@@ -2112,7 +2332,7 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
                                                 AttachmentThumbnail(image.dataUrl) { insertImageReference(index) }
                                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                                     Text("@${index + 1}", fontSize = 12.sp, fontFamily = FontFamily.Monospace,
-                                                        fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                                                        fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.primary)
                                                     Text(image.label, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                                                 }
@@ -2125,10 +2345,12 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             var tools by remember { mutableStateOf(false) }
                             Box {
-                                IconButton({ tools = true }, Modifier.size(44.dp).semantics { contentDescription = "附件与模型" }) { LineIcon("plus") }
-                                DropdownMenu(tools, { tools = false }, modifier = Modifier.widthIn(max = 300.dp), shape = RoundedCornerShape(24.dp),
+                                IconButton({ tools = true }, Modifier.size(44.dp).chatPressFeedback().semantics { contentDescription = "附件与对话设置" }) {
+                                    LineIcon("plus", color = ChatPalette.secondary)
+                                }
+                                DropdownMenu(tools, { tools = false }, modifier = Modifier.width(300.dp), shape = RoundedCornerShape(24.dp),
                                     containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp,
-                                    shadowElevation = 4.dp, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+                                    shadowElevation = 0.dp, border = null) {
                                     Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                         Surface(onClick = { tools = false; addImage() }, enabled = true,
                                             color = Color.Transparent, shape = RoundedCornerShape(12.dp)) {
@@ -2138,41 +2360,28 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
                                                 Text("添加图片", fontSize = 14.sp)
                                             }
                                         }
-                                        Surface(onClick = { tools = false; addVideo() }, enabled = true,
-                                            color = Color.Transparent, shape = RoundedCornerShape(12.dp)) {
-                                            Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                                LineIcon("play", Modifier.size(20.dp))
-                                                Text("添加视频（原画质）", fontSize = 14.sp)
-                                            }
-                                        }
                                         Surface(onClick = { tools = false; addFiles() }, enabled = true,
                                             color = Color.Transparent, shape = RoundedCornerShape(12.dp)) {
                                             Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                                 LineIcon("file", Modifier.size(20.dp))
-                                                Text("添加文件（也可从 QQ / 微信分享）", fontSize = 14.sp)
+                                                Text("添加文件 / 视频", fontSize = 14.sp)
                                             }
                                         }
-                                        Surface(onClick = { tools = false; enterWorkspace() }, enabled = true,
+                                        Surface(onClick = { tools = false; executionSettings = true }, enabled = true,
                                             color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(12.dp)) {
                                             Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                                 LineIcon("sliders", Modifier.size(20.dp), MaterialTheme.colorScheme.primary)
-                                                Text("打开工作区", fontSize = 14.sp,
+                                                Text("工作区与权限", fontSize = 14.sp,
                                                     color = MaterialTheme.colorScheme.primary)
                                             }
                                         }
-                                        TextButton({ tools = false; addingContext = true }, Modifier.fillMaxWidth()) { ActionLabel("link", "添加网页或文字") }
-                                        var modelExpanded by remember { mutableStateOf(false) }
-                                        TextButton({ modelExpanded = !modelExpanded }, Modifier.fillMaxWidth()) { ActionLabel("sliders", "模型与推理强度", fontSize = 13.sp) }
-                                        AnimatedVisibility(modelExpanded) {
-                                            Column {
-                                                ModelPicker(vm)
-                                                ReasoningEffortSlider(vm.currentExecution.effort, vm.reasoningEfforts(), vm.model, true, vm::setReasoningEffort)
-                                            }
-                                        }
-                                        MutedText("模型与推理强度用于下一次发送或排队")
+                                        ReasoningEffortSlider(
+                                            value = vm.currentExecution.effort, options = vm.reasoningEfforts(), model = vm.model,
+                                            enabled = true, onChange = vm::setReasoningEffort,
+                                            modelPicker = { ModelPicker(vm) })
+                                        MutedText("用于下一次发送或排队")
                                     }
                                 }
                             }
@@ -2182,31 +2391,40 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
                                 vm.updateDraft(thread.id, value.text)
                             },
                                 Modifier.weight(1f).padding(vertical = 10.dp, horizontal = 4.dp).focusRequester(focus)
+                                    .semantics { contentDescription = "消息输入框" }
 ,
                                 enabled = true, minLines = 1, maxLines = 4,
-                                textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface, lineHeight = 24.sp),
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(color = ChatPalette.text, fontFamily = rememberChatBodyFamily(), fontWeight = FontWeight.Normal, fontSize = 15.sp, lineHeight = 24.sp, letterSpacing = 0.sp),
+                                cursorBrush = SolidColor(ChatPalette.secondary),
                                 visualTransformation = mentionTransformation,
                                 decorationBox = { field ->
-                                    if (draft.isEmpty()) Text("发消息…", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 16.sp)
+                                    if (draft.isEmpty()) Text("发消息…", color = ChatPalette.muted, fontSize = 15.sp, lineHeight = 24.sp, fontFamily = rememberChatBodyFamily())
                                     field()
                                 })
                             if (running) IconButton(vm::stop,
                                 enabled = vm.connected && !vm.operationPending("停止任务", thread.id),
                                 modifier = Modifier.size(44.dp).semantics { contentDescription = "停止当前任务" }) {
                                 if (vm.operationPending("停止任务", thread.id)) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                                else LineIcon("stop", Modifier.size(21.dp))
+                                else LineIcon("stop", Modifier.size(19.dp), ChatPalette.secondary)
                             }
-                            FilledIconButton(if (running) vm::enqueueDraft else vm::send,
-                                enabled = vm.canSendToThread(thread.id) && (draft.isNotBlank() || imageAttachments.isNotEmpty() || videoAttachment != null || sharedFiles.isNotEmpty() || references.isNotEmpty()) && !sending && thread.id !in vm.queueSubmitting,
-                                modifier = Modifier.size(44.dp).semantics { contentDescription = if (running) "排队发送消息" else "发送消息" }, shape = CircleShape,
+                            val sendInteraction = remember { MutableInteractionSource() }
+                            val sendScale = rememberPressScale(sendInteraction, 0.92f)
+                            val hasSendContent = draft.isNotBlank() || imageAttachments.isNotEmpty() || videoAttachment != null || sharedFiles.isNotEmpty() || references.isNotEmpty()
+                            FilledIconButton({
+                                if (!hasSendContent) sendNudge++
+                                else if (running) vm.enqueueDraft() else vm.send()
+                            },
+                                enabled = vm.canSendToThread(thread.id) && !sending && thread.id !in vm.queueSubmitting,
+                                modifier = Modifier.size(44.dp).graphicsLayer { scaleX = sendScale; scaleY = sendScale }
+                                    .semantics { contentDescription = if (running) "排队发送消息" else "发送消息" }, shape = CircleShape,
+                                interactionSource = sendInteraction,
                                 colors = IconButtonDefaults.filledIconButtonColors(
-                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                                    disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant)) {
+                                    containerColor = ChatPalette.code,
+                                    contentColor = ChatPalette.secondary,
+                                    disabledContainerColor = ChatPalette.code,
+                                    disabledContentColor = ChatPalette.secondary)) {
                                 if (sending || thread.id in vm.queueSubmitting) SmallProgress("正在提交消息", Modifier.size(18.dp))
-                                else LineIcon(if (running) "history" else "north", Modifier.size(21.dp))
+                                else LineIcon(if (running) "history" else "north", Modifier.size(21.dp), ChatPalette.secondary)
                             }
                         }
                     }
@@ -2218,8 +2436,20 @@ private fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boole
     }
 
     }
-    if (addingContext) AddContextDialog(vm) { addingContext = false }
+    if (executionSettings) ExecutionSettingsDialog(vm) { executionSettings = false }
+    pendingChatLink?.let { link ->
+        AlertDialog(onDismissRequest = { pendingChatLink = null },
+            title = { Text("打开外部链接？") },
+            text = { Text("将打开 ${runCatching { java.net.URI(link).host }.getOrNull().orEmpty()} 的内容。") },
+            confirmButton = { TextButton(onClick = {
+                pendingChatLink = null
+                onOpenWorkspaceLink(link, thread.cwd.ifBlank { vm.cwd })
+            }) { Text("打开") } },
+            dismissButton = { TextButton(onClick = { pendingChatLink = null }) { Text("取消") } })
+    }
 
+}
+}
 }
 
 @Composable
@@ -2264,60 +2494,22 @@ private fun WorkspacePage(vm: MobileViewModel, thread: CodexThread, project: Str
     val swipeTarget: (Float, Float, Float) -> (() -> Unit)? = { _, _, delta ->
         if (delta > 0f) onBack else null
     }
+    WorkspaceTheme {
     CompositionLocalProvider(LocalMessageNavigation provides swipeTarget) {
     val showingPreview = selectedTab == 5 && preview != null
     Column(modifier.background(MaterialTheme.colorScheme.background)
         .then(if (showingPreview) Modifier.safeDrawingPadding() else Modifier)
         .pageNavigationSwipe(target = swipeTarget)) {
-        if (showingPreview) {
-            val target = checkNotNull(preview)
-            val returnFromPreview = if (previewSources.size > 1) onPreviewBack else onClosePreview
-            val canQuote = !target.remote && target.kind != WorkspacePreviewKind.DIRECTORY
-            Row(Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(returnFromPreview, Modifier.size(40.dp).semantics {
-                    contentDescription = if (previewSources.size > 1) "返回上一个预览" else "返回工作区"
-                }) { LineIcon("back", Modifier.size(19.dp)) }
-                Surface(onClick = { tabsExpanded = !tabsExpanded }, modifier = Modifier.weight(1f).padding(horizontal = 3.dp),
-                    shape = RoundedCornerShape(13.dp), color = if (tabsExpanded) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .45f) else Color.Transparent) {
-                    Row(Modifier.fillMaxWidth().height(38.dp).padding(horizontal = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-                        LineIcon(workspaceTabIcon(active?.kind ?: 5), Modifier.size(15.dp), MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(target.displayName, Modifier.weight(1f).padding(horizontal = 8.dp), fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("${session.tabs.size}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(if (tabsExpanded) "⌃" else "⌄", Modifier.padding(start = 7.dp), fontSize = 16.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                if (canQuote) TextButton(onClick = {
-                    vm.addWorkspaceFileContext(target.source, target.name)
-                    onBack()
-                }, enabled = vm.connected, contentPadding = PaddingValues(horizontal = 5.dp),
-                    modifier = Modifier.semantics { contentDescription = "引用到聊天" }) {
-                    LineIcon("plus", Modifier.size(15.dp))
-                    Text("引用", fontSize = 12.sp)
-                }
-                IconButton(onNewTab, Modifier.size(40.dp).semantics { contentDescription = "新建标签页" }) {
-                    LineIcon("plus", Modifier.size(19.dp))
-                }
-            }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        } else {
-            Row(Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onBack, Modifier.size(40.dp).semantics { contentDescription = "返回聊天" }) { LineIcon("back", Modifier.size(19.dp)) }
-                Surface(onClick = { tabsExpanded = !tabsExpanded }, modifier = Modifier.weight(1f).padding(horizontal = 3.dp),
-                    shape = RoundedCornerShape(13.dp), color = if (tabsExpanded) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .45f) else Color.Transparent) {
-                    Row(Modifier.fillMaxWidth().height(38.dp).padding(horizontal = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-                        LineIcon(workspaceTabIcon(active?.kind ?: 7), Modifier.size(15.dp), MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(active?.title ?: "新标签页", Modifier.weight(1f).padding(horizontal = 8.dp), fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("${session.tabs.size}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(if (tabsExpanded) "⌃" else "⌄", Modifier.padding(start = 7.dp), fontSize = 16.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                IconButton(onNewTab, Modifier.size(40.dp).semantics { contentDescription = "新建标签页" }) { LineIcon("plus", Modifier.size(19.dp)) }
-            }
-        }
+        WorkspaceTopBar(
+            title = if (showingPreview) checkNotNull(preview).displayName else active?.title ?: "新标签页",
+            project = cwd, tabCount = session.tabs.size, expanded = tabsExpanded,
+            onBack = if (showingPreview) { if (previewSources.size > 1) onPreviewBack else onClosePreview } else onBack,
+            backDescription = if (showingPreview) { if (previewSources.size > 1) "返回上一个预览" else "返回工作区" } else "返回聊天",
+            onToggleTabs = { tabsExpanded = !tabsExpanded }, onNewTab = onNewTab,
+            onQuote = if (showingPreview && preview?.remote == false && preview.kind != WorkspacePreviewKind.DIRECTORY) ({
+                vm.addWorkspaceFileContext(preview.source, preview.name)
+                onBack()
+            }) else null, quoteEnabled = vm.connected)
         if (tabsExpanded) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 12.dp, end = 6.dp, bottom = 5.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             session.tabs.forEach { page ->
@@ -2408,80 +2600,11 @@ private fun WorkspacePage(vm: MobileViewModel, thread: CodexThread, project: Str
         }
     }
     }
-}
-
-private fun workspaceTabIcon(kind: Int): String = when (kind) {
-    0 -> "folder"
-    1 -> "code"
-    2 -> "link"
-    3 -> "image"
-    4 -> "chat"
-    5 -> "eye"
-    6 -> "code"
-    else -> "plus"
+    }
 }
 
 private fun pathForTerminal(location: String?, cwd: String): String =
     workspaceDirectory(location.orEmpty().ifBlank { cwd }, cwd)
-
-@Composable
-private fun WorkspaceStartPage(onOpenTab: (Int) -> Unit, onOpenAddress: (String) -> Unit,
-    modifier: Modifier = Modifier) {
-    var address by rememberSaveable { mutableStateOf("") }
-    var moreOpen by remember { mutableStateOf(false) }
-    val keyboard = LocalSoftwareKeyboardController.current
-    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 18.dp),
-        verticalArrangement = Arrangement.Top) {
-        Surface(Modifier.fillMaxWidth().shadow(2.dp, RoundedCornerShape(28.dp)), shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .65f))) {
-            Row(Modifier.fillMaxWidth().height(52.dp).padding(start = 14.dp, end = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-                LineIcon("search", Modifier.size(18.dp), MaterialTheme.colorScheme.onSurfaceVariant)
-                BasicTextField(address, { address = it }, Modifier.weight(1f).padding(horizontal = 11.dp), singleLine = true,
-                    textStyle = LocalTextStyle.current.copy(fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurface),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = androidx.compose.ui.text.input.ImeAction.Go),
-                    keyboardActions = androidx.compose.foundation.text.KeyboardActions(onGo = { if (address.isNotBlank()) { onOpenAddress(address); keyboard?.hide() } }),
-                    decorationBox = { field -> Box {
-                        if (address.isBlank()) Text("搜索或输入网址", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        field()
-                    } })
-                IconButton(onClick = { if (address.isNotBlank()) { onOpenAddress(address); keyboard?.hide() } },
-                    enabled = address.isNotBlank(), modifier = Modifier.size(40.dp)) { LineIcon("arrow-right", Modifier.size(17.dp)) }
-            }
-        }
-        Spacer(Modifier.height(25.dp))
-        Row(Modifier.fillMaxWidth().padding(start = 1.dp, end = 1.dp, bottom = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("打开", Modifier.weight(1f), fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurface,
-                fontWeight = FontWeight.Medium)
-            Box {
-                IconButton(onClick = { moreOpen = true }, Modifier.size(36.dp).semantics { contentDescription = "更多工作区入口" }) {
-                    LineIcon("more", Modifier.size(18.dp), MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                DropdownMenu(expanded = moreOpen, onDismissRequest = { moreOpen = false }) {
-                    DropdownMenuItem(leadingIcon = { LineIcon("image", Modifier.size(18.dp)) },
-                        text = { Text("媒体库", fontSize = 13.sp) }, onClick = { moreOpen = false; onOpenTab(3) })
-                }
-            }
-        }
-        val shortcuts = listOf(0 to "文件", 1 to "变更", 6 to "终端", 4 to "侧边聊天")
-        shortcuts.chunked(2).forEach { row ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                row.forEach { (kind, title) ->
-                    Surface(onClick = { onOpenTab(kind) }, modifier = Modifier.weight(1f).padding(vertical = 3.dp),
-                        shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
-                        Column(Modifier.fillMaxWidth().height(88.dp).padding(13.dp), verticalArrangement = Arrangement.SpaceBetween) {
-                            LineIcon(workspaceTabIcon(kind), Modifier.size(17.dp), MaterialTheme.colorScheme.onSurface)
-                            Text(title, fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurface, maxLines = 1,
-                                overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
-                if (row.size == 1) Spacer(Modifier.weight(1f))
-            }
-        }
-    }
-}
 
 @Composable
 private fun WorkspaceTerminal(vm: MobileViewModel, tabId: String, path: String, modifier: Modifier = Modifier) {
@@ -2491,8 +2614,8 @@ private fun WorkspaceTerminal(vm: MobileViewModel, tabId: String, path: String, 
     LaunchedEffect(state.output) { scroll.animateScrollTo(scroll.maxValue) }
     Column(modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            LineIcon("code", Modifier.size(16.dp), MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(path.removePrefix(WORKSPACE_ROOT).ifBlank { "/" }, Modifier.weight(1f).padding(start = 8.dp),
+            LineIcon("terminal", Modifier.size(16.dp), MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(path.removePrefix(vm.workspaceRoot).ifBlank { "/" }, Modifier.weight(1f).padding(start = 8.dp),
                 fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             TextButton(onClick = { vm.clearWorkspaceTerminal(tabId) }, enabled = !state.running) { Text("清空", fontSize = 12.sp) }
         }
@@ -2508,6 +2631,7 @@ private fun WorkspaceTerminal(vm: MobileViewModel, tabId: String, path: String, 
             fontSize = 11.sp, color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
         Row(Modifier.fillMaxWidth().padding(top = 9.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(command, { command = it }, Modifier.weight(1f), singleLine = true,
+                shape = RoundedCornerShape(28.dp),
                 placeholder = { Text("输入命令", fontSize = 13.sp) }, textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 13.sp),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = androidx.compose.ui.text.input.ImeAction.Send),
                 keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSend = {
@@ -2550,7 +2674,7 @@ private fun WorkspaceLinkPreview(vm: MobileViewModel, threadId: String, project:
         if (!navigationInParent) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(back, modifier = Modifier.semantics { contentDescription = if (canGoBack) "返回上一个预览" else "返回" }) { LineIcon("back") }
-                Text(target.displayName, Modifier.weight(1f).padding(horizontal = 8.dp), fontWeight = FontWeight.SemiBold,
+                Text(target.displayName, Modifier.weight(1f).padding(horizontal = 8.dp), fontWeight = FontWeight.Medium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 IconButton(onClose, Modifier.semantics { contentDescription = "关闭预览" }) { LineIcon("close") }
             }
@@ -2611,6 +2735,8 @@ private fun WorkspaceDocumentPreview(vm: MobileViewModel, threadId: String, proj
     val scope = rememberCoroutineScope()
     var file by remember(target.source) { mutableStateOf<File?>(null) }
     var text by remember(target.source) { mutableStateOf<WorkspacePreviewText?>(null) }
+    var previewLimit by remember(target.source) { mutableIntStateOf(192_000) }
+    var loadingMoreText by remember(target.source) { mutableStateOf(false) }
     var html by remember(target.source) { mutableStateOf<String?>(null) }
     var error by remember(target.source) { mutableStateOf("") }
     var status by remember(target.source) { mutableStateOf("") }
@@ -2647,6 +2773,7 @@ private fun WorkspaceDocumentPreview(vm: MobileViewModel, threadId: String, proj
         error = ""
         file = null
         text = null
+        previewLimit = 192_000
         html = null
         try {
             val cached = if (target.remote) downloadWorkspacePreviewUrl(target.source, File(context.cacheDir, "workspace-files"))
@@ -2743,8 +2870,9 @@ private fun WorkspaceDocumentPreview(vm: MobileViewModel, threadId: String, proj
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(sourceScroll).padding(16.dp)) {
                     CompositionLocalProvider(LocalDensity provides androidx.compose.ui.unit.Density(textDensity.density, textDensity.fontScale * textZoom)) {
-                        if (isMarkdown && !raw) ChatMarkdown(content.text, vm, target.linkBase,
-                            onOpenLink = { onOpenLink(it, target.linkBase) })
+                                if (isMarkdown && !raw) ChatMarkdown(content.text, vm, target.linkBase,
+                            onOpenLink = { onOpenLink(it, target.linkBase) }, lineSpacing = 1.45f,
+                            textColor = MaterialTheme.colorScheme.onSurface)
                         else SelectionContainer {
                             val highlightedSource = remember(content.text, target.extension) {
                                 highlightWorkspaceSource(content.text, target.extension)
@@ -2768,8 +2896,23 @@ private fun WorkspaceDocumentPreview(vm: MobileViewModel, threadId: String, proj
                                 })
                         }
                     }
-                    if (content.truncated) Text("文件较长，当前只预览开头部分；保存可获取完整文件。",
-                        Modifier.padding(top = 12.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (content.truncated) Column(Modifier.padding(top = 12.dp)) {
+                        Text("文件较长，已分段加载。", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        TextButton(enabled = !loadingMoreText, onClick = {
+                            val cached = file ?: return@TextButton
+                            scope.launch {
+                                loadingMoreText = true
+                                try {
+                                    val nextLimit = (previewLimit.toLong() + 192_000).coerceAtMost(Int.MAX_VALUE.toLong() - 1).toInt()
+                                    val next = withContext(Dispatchers.IO) { readWorkspacePreviewText(cached, nextLimit) }
+                                    previewLimit = nextLimit
+                                    text = next
+                                } catch (cancelled: CancellationException) { throw cancelled }
+                                catch (failure: Exception) { status = "加载失败：${failure.message}" }
+                                finally { loadingMoreText = false }
+                            }
+                        }) { Text(if (loadingMoreText) "正在加载…" else "继续加载正文") }
+                    }
                 }
             }
             else -> Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -2868,21 +3011,22 @@ private fun WorkspaceSideChat(vm: MobileViewModel, threadId: String, project: St
         if (chat.error.isNotBlank()) Text(chat.error, fontSize = 12.sp, color = MaterialTheme.colorScheme.error,
             modifier = Modifier.padding(bottom = 6.dp))
         Surface(Modifier.fillMaxWidth().padding(bottom = 12.dp).animateContentSize(),
-            shape = RoundedCornerShape(22.dp), color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)) {
+            shape = RoundedCornerShape(28.dp), color = Color.White, contentColor = ChatPalette.text,
+            border = BorderStroke(1.dp, Color(0xFF606060))) {
             Row(Modifier.padding(6.dp), verticalAlignment = Alignment.Bottom) {
                 BasicTextField(chat.draft, { vm.editSideChat(threadId, it) },
-                    Modifier.weight(1f).heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 13.dp),
-                    maxLines = 4, textStyle = LocalTextStyle.current.copy(fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurface),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    Modifier.weight(1f).heightIn(min = 44.dp).padding(horizontal = 12.dp, vertical = 10.dp),
+                    maxLines = 4, textStyle = LocalTextStyle.current.copy(fontSize = 15.sp, lineHeight = 24.sp, color = ChatPalette.text),
+                    cursorBrush = SolidColor(ChatPalette.secondary),
                     decorationBox = { field ->
-                        Box { if (chat.draft.isBlank()) Text("问一个问题…", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant); field() }
+                        Box { if (chat.draft.isBlank()) Text("问一个问题…", fontSize = 15.sp, lineHeight = 24.sp, color = ChatPalette.muted); field() }
                     })
                 FilledIconButton(onClick = { keyboard?.hide(); vm.sendSideChat(threadId) },
                     enabled = vm.connected && pending == null && chat.draft.isNotBlank(),
-                    modifier = Modifier.size(48.dp).semantics { contentDescription = "发送侧边问题" },
-                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = MaterialTheme.colorScheme.primaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer)) {
+                    modifier = Modifier.size(44.dp).chatPressFeedback().semantics { contentDescription = "发送侧边问题" },
+                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = ChatPalette.code,
+                        contentColor = ChatPalette.secondary, disabledContainerColor = ChatPalette.code,
+                        disabledContentColor = ChatPalette.muted)) {
                     LineIcon("send")
                 }
             }
@@ -2902,9 +3046,9 @@ private fun WorkspaceSideChat(vm: MobileViewModel, threadId: String, project: St
 private fun SideChatBubble(author: String, message: String, onOpenLink: (String) -> Unit = {}) {
     val isAssistant = author == "Codex"
     BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = if (isAssistant) Alignment.CenterStart else Alignment.CenterEnd) {
-        Surface(if (isAssistant) Modifier.fillMaxWidth() else Modifier.widthIn(max = maxWidth * 0.88f),
-            shape = RoundedCornerShape(16.dp, 16.dp, if (isAssistant) 16.dp else 5.dp, 16.dp),
-            color = if (isAssistant) Color.Transparent else Color(0xFFE6DCC8)) {
+        Surface(if (isAssistant) Modifier.fillMaxWidth() else Modifier.widthIn(max = maxWidth * 0.78f),
+            shape = RoundedCornerShape(22.dp),
+            color = if (isAssistant) Color.Transparent else MaterialTheme.colorScheme.surfaceVariant) {
             Column(Modifier.padding(horizontal = if (isAssistant) 4.dp else 14.dp, vertical = 10.dp)) {
                 if (isAssistant) MarkdownMessage(message, onOpenLink = onOpenLink)
                 else SelectionContainer { Text(message, fontSize = 14.sp) }
@@ -3288,33 +3432,30 @@ private fun WorkspaceMediaThumbnail(entry: WorkspaceMedia, cached: File?) {
 }
 
 @Composable
-private fun SmoothAssistantMessage(line: ChatLine, vm: MobileViewModel, onOpenLink: (String) -> Unit, canCopy: Boolean) {
+private fun AssistantMessage(line: ChatLine, vm: MobileViewModel, onOpenLink: (String) -> Unit, canCopy: Boolean) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    var visible by rememberSaveable(line.id) { mutableStateOf(if (line.streaming) "" else assistantAnswerText(line.text)) }
-    var animate by remember(line.id) { mutableStateOf(line.streaming) }
-    val answerText = assistantAnswerText(line.text)
+    // MarkdownReader already coalesces network deltas. Keep one authoritative text source
+    // instead of replaying a second frame-by-frame animation through an asynchronous renderer.
+    val answerText = line.text
     var copied by remember(line.id) { mutableStateOf(false) }
     LaunchedEffect(copied, answerText) {
         if (copied) { delay(1_500); copied = false }
     }
-    // The ViewModel replaces the line for each delta. Keying by the actual target
-    // makes each replacement observable while keeping the already revealed prefix.
-    LaunchedEffect(line.id, answerText, line.streaming) {
-        animate = animate || line.streaming
-        if (!animate) {
-            visible = answerText
-            return@LaunchedEffect
-        }
-        while (visible != answerText) {
-            withFrameNanos { }
-            visible = nextStreamText(visible, answerText)
-        }
-    }
     val base = vm.activeThread?.cwd?.ifBlank { vm.cwd } ?: vm.cwd
-    val sources = remember(line.images, base) { distinctChatImageSources(line.images, base) }
+    val sources = remember(line.images, answerText, base) {
+        extraChatImageSources(answerText, line.images, base)
+    }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (visible.isNotEmpty()) ChatMarkdown(visible, vm, base, onOpenLink, excludedImages = sources.toSet(), selectable = canCopy)
-        if (sources.isNotEmpty()) ChatImageGallery(sources, vm, base)
+        if (line.phase == "commentary") ProgressNarration {
+            if (answerText.isNotEmpty()) ChatMarkdown(answerText, vm, base, onOpenLink, excludedImages = sources.toSet(), selectable = canCopy,
+                streaming = line.streaming)
+            if (sources.isNotEmpty()) ChatImageGallery(sources, vm, base)
+        } else {
+            if (answerText.isNotEmpty()) ChatMarkdown(answerText, vm, base, onOpenLink, excludedImages = sources.toSet(), selectable = canCopy,
+                inlinePages = true, pagesReady = !line.streaming,
+                streaming = line.streaming)
+            if (sources.isNotEmpty()) ChatImageGallery(sources, vm, base)
+        }
         if (canCopy && answerText.isNotBlank()) {
             IconButton(onClick = {
                 val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -3326,12 +3467,6 @@ private fun SmoothAssistantMessage(line: ChatLine, vm: MobileViewModel, onOpenLi
             }
         }
     }
-}
-
-private fun assistantAnswerText(text: String): String {
-    val marker = Regex("(?m)^[ \\t]*(?:改动见|改动位于|修改见|修改位于|相关文件见|文件改动见|代码改动见)\\s*[:：]?").find(text)
-    return if (marker != null && text.substring(0, marker.range.first).isNotBlank())
-        text.substring(0, marker.range.first).trimEnd() else text
 }
 
 @Composable
@@ -3382,7 +3517,13 @@ private fun ChatImage(
     val context = androidx.compose.ui.platform.LocalContext.current
     val saveScope = rememberCoroutineScope()
     var retryCount by remember(source) { mutableIntStateOf(0) }
-    val imageLoad by produceState<ChatImageLoad?>(null, source, retryCount) {
+    val rememberedImage = remember(source) { chatImageMemoryCache.get(source) }
+    val imageLoad by produceState<ChatImageLoad?>(rememberedImage, source, retryCount) {
+        val cached = chatImageMemoryCache.get(source)
+        if (retryCount == 0 && cached?.bitmap != null) {
+            value = cached
+            return@produceState
+        }
         value = null
         value = withContext(Dispatchers.IO) {
             try {
@@ -3410,7 +3551,10 @@ private fun ChatImage(
                 check(bytes != null) { "图片来源格式不受支持" }
                 val decoded = imageDecodeSemaphore.withPermit { decodeChatBitmap(bytes) }
                 check(decoded != null) { "图片格式无法解码" }
-                ChatImageLoad(bytes = bytes, bitmap = decoded)
+                ChatImageLoad(bytes = bytes, bitmap = decoded).also { loaded ->
+                    if (chatImageMemoryWeight(source, loaded) <= CHAT_IMAGE_MEMORY_LIMIT)
+                        chatImageMemoryCache.put(source, loaded)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -3775,9 +3919,16 @@ private const val MAX_CHAT_IMAGE_SOURCE_PIXELS = 100_000_000L
 private const val MAX_CHAT_IMAGE_DECODE_PIXELS = 2_500_000L
 private const val MAX_CHAT_IMAGE_PREVIEW_PIXELS = 20_000_000L
 private data class ChatImageLoad(val bytes: ByteArray? = null, val bitmap: android.graphics.Bitmap? = null, val error: String? = null)
+private const val CHAT_IMAGE_MEMORY_LIMIT = 24 * 1024 * 1024
+private fun chatImageMemoryWeight(source: String, image: ChatImageLoad): Int =
+    (source.length.toLong() * 2 + (image.bytes?.size ?: 0) + (image.bitmap?.allocationByteCount ?: 0))
+        .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+private val chatImageMemoryCache = object : android.util.LruCache<String, ChatImageLoad>(CHAT_IMAGE_MEMORY_LIMIT) {
+    override fun sizeOf(key: String, value: ChatImageLoad): Int = chatImageMemoryWeight(key, value)
+}
 private data class WorkspaceImageLoad(val uri: String? = null, val error: String? = null)
 
-private fun decodeChatBitmap(bytes: ByteArray, maxPixels: Long = MAX_CHAT_IMAGE_DECODE_PIXELS): android.graphics.Bitmap? {
+internal fun decodeChatBitmap(bytes: ByteArray, maxPixels: Long = MAX_CHAT_IMAGE_DECODE_PIXELS): android.graphics.Bitmap? {
     if (bytes.isEmpty() || bytes.size > MAX_CHAT_IMAGE_BYTES) return null
     if (isSvgImage(bytes)) return decodeSvgBitmap(bytes, maxPixels)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -3854,10 +4005,11 @@ private fun ChatImageSource(
     val cachedFile = source.startsWith("file:") && runCatching {
         File(URI(source)).canonicalPath.startsWith(File(context.cacheDir, "markdown-images").canonicalPath + "/")
     }.getOrDefault(false)
-    val indexedCache = if (galleryPage) remember(source, baseDirectory, vm.mediaCacheRevision) {
+    val indexedCache = remember(source, baseDirectory, vm.connected, vm.host, vm.port, vm.username, vm.mediaCacheRevision) {
         val resolved = workspacePreviewTarget(source, baseDirectory)?.source ?: source
-        vm.cachedWorkspaceMedia(WorkspaceMedia(resolved, false, ""), baseDirectory)
-    } else null
+        if (galleryPage) vm.cachedWorkspaceMedia(WorkspaceMedia(resolved, false, ""), baseDirectory)
+        else vm.cachedChatImage(resolved, baseDirectory)
+    }
     if (indexedCache != null) {
         ChatImage(indexedCache.toURI().toString(), compact, onClick, galleryPage, modifier)
         return
@@ -3900,43 +4052,41 @@ private fun ChatImageSource(
 
 @Composable
 private fun ChatMarkdown(markdown: String, vm: MobileViewModel, baseDirectory: String, onOpenLink: (String) -> Unit = {},
-    excludedImages: Set<String> = emptySet(), selectable: Boolean = true) {
-    val bounded = truncateChatText(visualizationPreviewLinks(markdown))
+    excludedImages: Set<String> = emptySet(), selectable: Boolean = true, textSize: androidx.compose.ui.unit.TextUnit = 16.sp,
+    lineSpacing: Float = 1.65f, textColor: Color = Color.Unspecified, inlinePages: Boolean = false, pagesReady: Boolean = true,
+    streaming: Boolean = false) {
+    val bounded = remember(markdown) { visualizationPreviewLinks(markdown) }
     val plainImagePaths = remember(bounded, baseDirectory) { plainWorkspaceImagePaths(bounded, baseDirectory) }
-    val compacted = remember(bounded, plainImagePaths) {
+    val compacted = remember(bounded, plainImagePaths, baseDirectory) {
         removePlainWorkspaceImagePaths(bounded, plainImagePaths, baseDirectory)
     }
-    if (compacted.isNotBlank()) MarkdownMessage(compacted, onOpenLink, selectable)
-    if (markdown.codePointCount(0, markdown.length) > MAX_MARKDOWN_RENDER_CHARS) {
-        Text("内容较长，仅展示前 ${MAX_MARKDOWN_RENDER_CHARS / 1000} 千字符。", fontSize = 11.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-    distinctChatImageSources(markdownImageDestinations(compacted), baseDirectory).filterNot { it in excludedImages }.forEach { destination ->
-        val target = workspacePreviewTarget(destination, baseDirectory)
-        val source = target?.source ?: destination
-        key(source) { ChatImageSource(source, vm, baseDirectory,
-            onClick = if (source.startsWith("data:image/", true)) null else ({ onOpenLink(target?.navigationLink ?: source) })) }
-    }
-    plainImagePaths.filterNot { it in excludedImages }.forEach { path ->
+    if (compacted.isNotBlank()) MarkdownMessage(compacted, onOpenLink, selectable, textSize, lineSpacing, textColor,
+        vm = vm, baseDirectory = baseDirectory, streaming = streaming)
+    // Actual image nodes render in place. Only bare paths remain separate file attachments.
+    val attachmentImages = remember(compacted, plainImagePaths, baseDirectory) { extraChatImageSources(compacted, plainImagePaths, baseDirectory) }
+    attachmentImages.filterNot { it in excludedImages }.forEach { path ->
         key("plain-image-attachment:$path") {
             ChatWorkspaceImageAttachment(path, vm, baseDirectory, onOpenLink)
         }
     }
     val htmlPages = remember(bounded, baseDirectory) { workspaceHtmlAttachments(bounded, baseDirectory) }
-    htmlPages.forEach { page ->
+    htmlPages.forEachIndexed { index, page ->
         key("html-attachment:${page.source}") {
-            Surface(shape = RoundedCornerShape(13.dp), color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.fillMaxWidth()) {
-                Row(Modifier.clickable { onOpenLink(page.navigationLink) }.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    LineIcon("link", Modifier.size(24.dp), MaterialTheme.colorScheme.primary)
-                    Column(Modifier.weight(1f)) {
-                        Text(page.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1,
-                            overflow = TextOverflow.Ellipsis)
-                        Text("HTML 网页 · 点击打开", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (inlinePages && !page.remote && index < 3) {
+                InlineChatPagePreview(page, vm, pagesReady, onOpenLink)
+            } else {
+                Surface(shape = RoundedCornerShape(13.dp), color = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier.fillMaxWidth()) {
+                    Row(Modifier.clickable { onOpenLink(page.navigationLink) }.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        LineIcon("link", Modifier.size(24.dp), MaterialTheme.colorScheme.primary)
+                        Column(Modifier.weight(1f)) {
+                            Text(page.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis)
+                            Text("HTML 网页 · 点击打开", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        LineIcon("chevron", Modifier.size(18.dp))
                     }
-                    LineIcon("chevron", Modifier.size(18.dp))
                 }
             }
         }
@@ -3948,7 +4098,7 @@ private fun ChatMarkdown(markdown: String, vm: MobileViewModel, baseDirectory: S
     audioPages.forEach { audio ->
         key("audio-attachment:${audio.source}") {
             Surface(shape = RoundedCornerShape(13.dp), color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), modifier = Modifier.fillMaxWidth()) {
+                modifier = Modifier.fillMaxWidth()) {
                 Row(Modifier.clickable { onOpenLink(audio.navigationLink) }.padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     LineIcon("play", Modifier.size(24.dp), MaterialTheme.colorScheme.primary)
@@ -3984,7 +4134,6 @@ private fun ChatWorkspaceImageAttachment(
     Surface(
         shape = RoundedCornerShape(13.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth().animateContentSize(tween(180))
     ) {
         Column {
@@ -4036,7 +4185,13 @@ private fun ChatWorkspaceImageAttachment(
 private fun ChatVideoSource(path: String, vm: MobileViewModel, baseDirectory: String) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
-    val videoResult by produceState<Result<File>?>(null, path, baseDirectory, vm.connected) {
+    val cachedVideo = remember(path, baseDirectory, vm.host, vm.port, vm.username, vm.mediaCacheRevision) {
+        val resolved = workspacePreviewTarget(path, baseDirectory)?.source ?: path
+        vm.cachedWorkspaceMedia(WorkspaceMedia(resolved, true, ""), baseDirectory)
+    }
+    val videoResult by produceState<Result<File>?>(cachedVideo?.let { Result.success(it) },
+        path, baseDirectory, vm.connected, vm.host, vm.port, vm.username, cachedVideo) {
+        if (cachedVideo != null) { value = Result.success(cachedVideo); return@produceState }
         value = try {
             Result.success(vm.cacheWorkspaceVideo(path, baseDirectory))
         } catch (cancelled: CancellationException) {
@@ -4046,7 +4201,8 @@ private fun ChatVideoSource(path: String, vm: MobileViewModel, baseDirectory: St
         }
     }
     val videoFile = videoResult?.getOrNull()
-    val videoAspectRatio by produceState(16f / 9f, videoFile) {
+    var savedVideoRatio by rememberSaveable(path, baseDirectory) { mutableFloatStateOf(16f / 9f) }
+    val videoAspectRatio by produceState(savedVideoRatio, videoFile) {
         val file = videoFile
         value = if (file == null) 16f / 9f else withContext(Dispatchers.IO) {
             runCatching {
@@ -4061,8 +4217,9 @@ private fun ChatVideoSource(path: String, vm: MobileViewModel, baseDirectory: St
                     if (rotation == 90 || rotation == 270) { val oldWidth = width; width = height; height = oldWidth }
                     (width / height).coerceIn(0.1f, 10f)
                 } finally { retriever.release() }
-            }.getOrDefault(16f / 9f)
+            }.getOrDefault(savedVideoRatio)
         }
+        savedVideoRatio = value
     }
     var status by remember(path) { mutableStateOf("") }
     val name = path.substringAfterLast('/').substringAfterLast('\\').take(100).ifBlank { "andri-video.mp4" }
@@ -4116,12 +4273,7 @@ private fun formatVideoSize(bytes: Long): String = when {
     else -> "${(bytes / 1024).coerceAtLeast(1)} KB"
 }
 
-private const val MAX_MARKDOWN_RENDER_CHARS = 48_000
-private fun truncateChatText(value: String): String =
-    if (value.codePointCount(0, value.length) <= MAX_MARKDOWN_RENDER_CHARS) value
-    else value.substring(0, value.offsetByCodePoints(0, MAX_MARKDOWN_RENDER_CHARS))
-
-private fun loadCachedRemoteImage(url: String, cacheDir: File): ByteArray {
+internal fun loadCachedRemoteImage(url: String, cacheDir: File): ByteArray {
     val folder = File(cacheDir, "linked-images").apply { mkdirs() }
     val key = MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
@@ -4177,278 +4329,23 @@ private fun trimLinkedImageCache(folder: File) {
 private const val MAX_LINKED_IMAGE_CACHE_BYTES = 100L * 1024 * 1024
 
 @Composable
-private fun TimelineOutput(line: ChatLine, vm: MobileViewModel, onOpenLink: (String) -> Unit) {
-    val running = line.status == "inProgress" || line.status == "pending"
-    val processItems = remember(line.processItems) { visibleProcessItems(line.processItems) }
-    if (line.role == "thought" && processItems.isEmpty()) return
-    val activityItems = processItems.ifEmpty { listOf(line) }
-    val pendingQuestion = activityItems.any { isInlineUserInputRequest(it) && it.status == "pending" }
-    val answeredQuestion = activityItems.any { isInlineUserInputRequest(it) && it.status != "pending" }
-    var expanded by rememberSaveable(line.id) { mutableStateOf(running || pendingQuestion) }
-    val processEntries = remember(processItems) { processTimelineEntries(processItems) }
-    val pending = vm.requests.firstOrNull { "request:" + it.opt("id") == line.id }
-    val hasDetails = pending != null || isInlineUserInputRequest(line) || processEntries.isNotEmpty() || hasExecutionRecordBody(line)
-    val status = when (line.status) {
-        "pending" -> "等待回答"; "inProgress" -> "进行中"; "failed" -> "失败"; "declined" -> "已拒绝"
-        "answered" -> "已回答"; "approved" -> "已批准"; "interrupted" -> "已中断"; "resolved" -> "已处理"; else -> "已完成"
-    }
-    val statusSummary = if (running && line.processItems.any { it.status == "failed" }) "$status · 有失败项" else status
-    val stepCount = activityItems.count { !isInlineUserInputRequest(it) }
-    val questionSummary = when {
-        pendingQuestion && line.status != "pending" -> "等待回答"
-        pendingQuestion -> null
-        answeredQuestion -> "已记录回答"
-        else -> null
-    }
-    val headerSummary = listOfNotNull("$stepCount 个步骤", questionSummary, statusSummary).joinToString(" · ")
-    LaunchedEffect(line.id, pendingQuestion) { if (pendingQuestion) expanded = true }
-    Column(Modifier.fillMaxWidth()) {
-        Surface(onClick = { expanded = !expanded }, enabled = hasDetails, color = Color.Transparent) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Box(Modifier.size(25.dp).background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
-                    contentAlignment = Alignment.Center) {
-                    if (running) CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.7.dp,
-                        color = MaterialTheme.colorScheme.primary)
-                    else LineIcon(if (line.status == "failed") "close" else if (line.status == "interrupted") "stop" else "check",
-                        Modifier.size(15.dp), if (line.status == "failed") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary)
-                }
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(line.stage.takeIf { it.isNotBlank() } ?: "执行过程",
-                        fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(headerSummary, fontSize = 12.sp,
-                        color = if (line.status == "failed") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                if (hasDetails) LineIcon("chevron", Modifier.size(16.dp).graphicsLayer { rotationZ = if (expanded) 90f else 0f },
-                    MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-        if (!hasDetails) Text(executionRecordEmptyHint(line), Modifier.padding(start = 39.dp, bottom = 8.dp),
-            fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        AnimatedVisibility(expanded && hasDetails, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-            Column(Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 2.dp)) {
-                androidx.compose.foundation.text.selection.DisableSelection {
-                    if (isInlineUserInputRequest(line)) {
-                        TimelineRequestOptionsCard(vm, line, pending)
-                    } else if (processEntries.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
-                            var commandNumber = 0
-                            processEntries.forEach { entry ->
-                                if (entry.progress) {
-                                    TimelineProgressSegment(entry.items, vm, onOpenLink)
-                                } else {
-                                    groupProcessSteps(entry.items).forEach { group ->
-                                        val firstNumber = commandNumber + 1
-                                        commandNumber += group.items.count { !isInlineUserInputRequest(it) }
-                                        if (group.items.all(::isInlineUserInputRequest)) {
-                                            group.items.forEach { question ->
-                                                TimelineRequestOptionsCard(vm, question,
-                                                    vm.requests.firstOrNull { "request:" + it.opt("id") == question.id })
-                                            }
-                                        } else if (group.items.size > 1) {
-                                            TimelineProcessGroup(group, firstNumber, vm, onOpenLink)
-                                        } else {
-                                            TimelineProcessItem(group.items.single(), firstNumber, vm, onOpenLink, collapsible = true)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else TimelineProcessBody(line, vm, onOpenLink)
-                }
-                if (pending != null && !isInlineUserInputRequest(line)) TextButton({ vm.openPendingRequest(pending.get("id").toString()) }) {
-                    Text("处理此问答或审批", fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary)
+private fun TimelineOutput(line: ChatLine, vm: MobileViewModel, onOpenLink: (String) -> Unit, firstNumber: Int = 1) {
+    when {
+        isInlineUserInputRequest(line) -> TimelineRequestOptionsCard(vm, line,
+            vm.requests.firstOrNull { "request:" + it.opt("id") == line.id })
+        line.role == "request" -> {
+            val pending = vm.requests.firstOrNull { "request:" + it.opt("id") == line.id }
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(line.stage.ifBlank { "审批请求" }, fontSize = 13.sp, color = ChatPalette.secondary)
+                if (line.text.isNotBlank()) Text(line.text, fontSize = 12.sp, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis, color = ChatPalette.muted)
+                if (pending != null) TextButton({ vm.openPendingRequest(pending.get("id").toString()) }) {
+                    Text("处理此审批", fontSize = 12.sp)
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun TimelineProcessGroup(group: ProcessStepGroup, firstNumber: Int, vm: MobileViewModel,
-    onOpenLink: (String) -> Unit) {
-    val running = group.items.any { it.status == "inProgress" || it.status == "pending" }
-    val failed = group.items.any { it.status == "failed" }
-    val hasDetails = group.items.any(::hasExecutionRecordBody)
-    val lastNumber = firstNumber + group.items.lastIndex
-    val range = if (lastNumber == firstNumber) String.format(Locale.ROOT, "%02d", firstNumber)
-        else "${String.format(Locale.ROOT, "%02d", firstNumber)}–${String.format(Locale.ROOT, "%02d", lastNumber)}"
-    val status = when {
-        running -> "进行中"
-        failed -> "有失败项"
-        else -> "已完成"
-    }
-    var expanded by rememberSaveable("process-group:${group.items.first().id}", running) { mutableStateOf(running) }
-    Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
-        Surface(onClick = { expanded = !expanded }, enabled = hasDetails,
-            color = Color.Transparent, modifier = Modifier.fillMaxWidth()) {
-            Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                Box(Modifier.size(9.dp).background(
-                    if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondaryContainer, CircleShape))
-                Text(range, fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium,
-                    color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    Text(group.type, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("${group.items.size} 条同类步骤 · $status", fontSize = 11.sp,
-                        color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                if (hasDetails) LineIcon("chevron", Modifier.size(15.dp).graphicsLayer { rotationZ = if (expanded) 90f else 0f },
-                    MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-        if (!hasDetails) Text("未收到详细内容", Modifier.padding(start = 18.dp),
-            fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        AnimatedVisibility(expanded && hasDetails, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-            Column(Modifier.fillMaxWidth().padding(start = 17.dp)) {
-                group.items.forEachIndexed { index, item ->
-                    key("process-step-${firstNumber + index}-${item.id}") {
-                        TimelineProcessItem(item, firstNumber + index, vm, onOpenLink, collapsible = true)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun TimelineProgressSegment(items: List<ChatLine>, vm: MobileViewModel, onOpenLink: (String) -> Unit) {
-    val railColor = MaterialTheme.colorScheme.outlineVariant
-    androidx.compose.foundation.layout.Box(Modifier.fillMaxWidth()) {
-        androidx.compose.foundation.Canvas(Modifier.matchParentSize()) {
-            val x = 5.dp.toPx()
-            drawLine(railColor, androidx.compose.ui.geometry.Offset(x, 10.dp.toPx()),
-                androidx.compose.ui.geometry.Offset(x, size.height), strokeWidth = 1.dp.toPx())
-        }
-        Column(Modifier.fillMaxWidth().padding(start = 19.dp, bottom = 13.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items.forEachIndexed { index, item ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.Top) {
-                    Box(Modifier.padding(top = 5.dp).size(9.dp).background(MaterialTheme.colorScheme.secondaryContainer, CircleShape))
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(if (index == 0) "进度说明" else "继续处理", fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.secondary)
-                        TimelineProcessBody(item, vm, onOpenLink)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun TimelineProcessItem(item: ChatLine, number: Int, vm: MobileViewModel, onOpenLink: (String) -> Unit,
-    collapsible: Boolean = false) {
-    var expanded by rememberSaveable("process:${item.id}", collapsible) { mutableStateOf(!collapsible) }
-    val hasBody = hasExecutionRecordBody(item)
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.Top) {
-        Box(Modifier.padding(top = 12.dp).size(9.dp).background(
-            if (item.status == "failed") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline, CircleShape))
-        Column(Modifier.weight(1f).padding(bottom = 13.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            if (collapsible && hasBody) {
-                Surface(onClick = { expanded = !expanded }, color = Color.Transparent, modifier = Modifier.fillMaxWidth()) {
-                    TimelineProcessHeader(item, number, showChevron = true, expanded = expanded)
-                }
-            } else {
-                TimelineProcessHeader(item, number)
-            }
-            if (!hasBody) Text(executionRecordEmptyHint(item), fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-            else AnimatedVisibility(!collapsible || expanded,
-                enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-                Column(Modifier.fillMaxWidth()) { TimelineProcessBody(item, vm, onOpenLink) }
-            }
-        }
-    }
-}
-
-@Composable
-private fun TimelineProcessHeader(item: ChatLine, number: Int, showChevron: Boolean = false, expanded: Boolean = true) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-        Text(String.format(Locale.ROOT, "%02d", number), fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium,
-            color = if (item.status == "failed") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary)
-        Text(processStepType(item),
-            fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f))
-        if (showChevron) LineIcon("chevron", Modifier.size(15.dp).graphicsLayer {
-            rotationZ = if (expanded) 90f else 0f
-        }, MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
-
-@Composable
-private fun TimelineProcessBody(item: ChatLine, vm: MobileViewModel, onOpenLink: (String) -> Unit) {
-    val body = executionRecordBody(item)
-    if (item.role == "assistant") {
-        val base = vm.activeThread?.cwd?.ifBlank { vm.cwd } ?: vm.cwd
-        val sources = distinctChatImageSources(item.images, base)
-        if (item.text.isNotBlank()) ChatMarkdown(item.text, vm, base, onOpenLink,
-            excludedImages = sources.toSet(), selectable = false)
-        if (sources.isNotEmpty()) ChatImageGallery(sources, vm, base)
-    } else if (item.isReasoningSummary) {
-        if (item.text.isNotBlank()) MarkdownMessage(item.text, onOpenLink, selectable = false)
-    } else if (body.isNotBlank()) {
-        val output = truncateChatText(body) +
-            if (body.codePointCount(0, body.length) > MAX_MARKDOWN_RENDER_CHARS) "\r\n\r\n…内容过长，已截断显示。" else ""
-        TimelineOutputBlock(output, item.stage, item.toolType)
-    }
-}
-
-@Composable
-private fun TimelineOutputBlock(source: String, command: String, toolType: String) {
-    val scroll = rememberScrollState()
-    val palette = MaterialTheme.colorScheme
-    val highlighted = remember(source, command, toolType) {
-        highlightExecutionRecord(source, command, toolType)
-    }
-    LaunchedEffect(highlighted.failure) {
-        highlighted.failure?.let { failure ->
-            // Record the failure class without including commands or file contents in logs.
-            android.util.Log.w("ExecutionRecord", "Highlighting unavailable; showing original output: " +
-                failure.javaClass.simpleName)
-        }
-    }
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(11.dp),
-        color = palette.surfaceVariant.copy(alpha = 0.58f),
-        border = BorderStroke(1.dp, palette.outlineVariant.copy(alpha = 0.7f))
-    ) {
-        Text(
-            text = highlighted.text,
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 248.dp)
-                .verticalScroll(scroll)
-                .drawWithContent {
-                    drawContent()
-                    val maxScroll = scroll.maxValue
-                    if (maxScroll > 0) {
-                        val trackHeight = size.height
-                        val thumbHeight = (trackHeight * (scroll.viewportSize.toFloat() / (scroll.viewportSize + maxScroll)))
-                            .coerceAtLeast(22.dp.toPx())
-                            .coerceAtMost(trackHeight)
-                        val thumbTravel = (trackHeight - thumbHeight).coerceAtLeast(0f)
-                        val thumbTop = if (maxScroll == 0) 0f else thumbTravel * scroll.value / maxScroll
-                        drawRoundRect(
-                            color = palette.onSurfaceVariant.copy(alpha = 0.42f),
-                            topLeft = Offset(size.width - 4.dp.toPx(), thumbTop),
-                            size = Size(2.dp.toPx(), thumbHeight),
-                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(2.dp.toPx())
-                        )
-                    }
-                }
-                .padding(start = 11.dp, top = 9.dp, end = 11.dp, bottom = 9.dp),
-            fontSize = 11.sp,
-            lineHeight = 17.sp,
-            fontFamily = FontFamily.Monospace,
-            color = palette.onSurfaceVariant
-        )
+        line.role == "thought" || isToolStep(line) -> ToolStepGroup(line, firstNumber)
+        line.text.isNotBlank() -> MarkdownMessage(line.text, onOpenLink)
     }
 }
 
@@ -4471,7 +4368,7 @@ private fun QuestionFields(title: String, options: List<Pair<String, String>>, v
                     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 11.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(label, fontSize = 14.sp, lineHeight = 20.sp,
                             color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+                            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal)
                         if (description.isNotBlank()) Text(description, fontSize = 12.sp, lineHeight = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
@@ -4513,7 +4410,7 @@ private fun TimelineRequestOptionsCard(vm: MobileViewModel, line: ChatLine, requ
                     horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                     Box(Modifier.size(9.dp).background(MaterialTheme.colorScheme.secondaryContainer, CircleShape))
                     Text(if (line.status == "answered" || line.answers.any(String::isNotBlank)) "已回答" else "问答已处理",
-                        fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.5.sp, fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.secondary, modifier = Modifier.weight(1f))
                     LineIcon("chevron", Modifier.size(15.dp).graphicsLayer {
                         rotationZ = if (detailsExpanded) 90f else 0f
@@ -4550,7 +4447,7 @@ private fun TimelineRequestOptionsCard(vm: MobileViewModel, line: ChatLine, requ
         answers[questionId].orEmpty().isNotBlank()
     }
     Surface(shape = RoundedCornerShape(22.dp), color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), modifier = Modifier.fillMaxWidth()) {
+        modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 17.dp),
             verticalArrangement = Arrangement.spacedBy(15.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -4562,7 +4459,7 @@ private fun TimelineRequestOptionsCard(vm: MobileViewModel, line: ChatLine, requ
                 } else {
                     Box(Modifier.size(9.dp).background(MaterialTheme.colorScheme.secondary, CircleShape))
                 }
-                Text(if (answered) "已回答" else "请选择或填写", fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                Text(if (answered) "已回答" else "请选择或填写", fontSize = 14.sp, fontWeight = FontWeight.Medium,
                     modifier = Modifier.weight(1f))
                 if (responding) SmallProgress("正在提交")
             }
@@ -4601,12 +4498,12 @@ private fun TimelineRequestOptionsCard(vm: MobileViewModel, line: ChatLine, requ
                                     if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
                                     else MaterialTheme.colorScheme.surfaceVariant, CircleShape), contentAlignment = Alignment.Center) {
                                     if (selected) LineIcon("check", Modifier.size(15.dp), MaterialTheme.colorScheme.primary)
-                                    else Text((optionIndex + 1).toString(), fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                                    else Text((optionIndex + 1).toString(), fontSize = 13.sp, fontWeight = FontWeight.Medium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(label, fontSize = 14.sp, lineHeight = 20.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium)
+                                        fontWeight = if (selected) FontWeight.Medium else FontWeight.Medium)
                                     if (description.isNotBlank()) Text(description, fontSize = 12.sp, lineHeight = 17.sp,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
@@ -4678,20 +4575,26 @@ private fun AsyncQuestionCard(vm: MobileViewModel, line: ChatLine, latestQuestio
 }
 
 @Composable
-private fun MarkdownMessage(value: String, onOpenLink: (String) -> Unit, selectable: Boolean = true) {
+internal fun NativeMarkdownMessage(value: String, onOpenLink: (String) -> Unit, selectable: Boolean = true,
+    textSize: androidx.compose.ui.unit.TextUnit = 15.sp, lineSpacing: Float = 1.6f,
+    textColor: Color = ChatPalette.text, measurementOnly: Boolean = false, parseCache: MarkdownParseCache? = null) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val textSizePx = with(LocalDensity.current) { 15.sp.toPx() }
-    val color = MaterialTheme.colorScheme.onSurface
-    val linkColor = MaterialTheme.colorScheme.primary
-    val codeBg = MaterialTheme.colorScheme.primaryContainer
-    val codeFg = MaterialTheme.colorScheme.primary
+    val textSizePx = with(LocalDensity.current) { textSize.toPx() }
+    val color = textColor
+    val theme = LocalMarkdownChatTheme.current
+    val linkColor = theme?.color("link") ?: ChatPalette.secondary
+    val codeBg = theme?.code ?: ChatPalette.code
+    val codeFg = theme?.text ?: ChatPalette.text
+    val rule = theme?.rule ?: ChatPalette.rule
+    val codeSizePx = with(LocalDensity.current) { 13.sp.toPx() }
+    val codeHorizontalPaddingPx = with(LocalDensity.current) { 6.dp.toPx() }
+    val codeVerticalPaddingPx = with(LocalDensity.current) { 1.dp.toPx() }
+    val codeCornerRadiusPx = with(LocalDensity.current) { 5.dp.toPx() }
     val currentOpenLink by rememberUpdatedState(onOpenLink)
     val navigationTarget by rememberUpdatedState(LocalMessageNavigation.current)
-    val font = LocalAppFont.current
-    val resolver = androidx.compose.ui.platform.LocalFontFamilyResolver.current
-    val bodyTypeface = resolver.resolve(font.fontFamily).value as android.graphics.Typeface
-    val headingTypeface = resolver.resolve(font.headingFontFamily, FontWeight.Bold).value as android.graphics.Typeface
-    val markwon = remember(context, codeBg, codeFg, headingTypeface) {
+    val bodyTypeface = rememberChatBodyTypeface()
+    val headingTypeface = rememberChatBodyTypeface(medium = true)
+    val markwon = remember(context, codeBg, codeFg, rule, headingTypeface, codeSizePx, codeHorizontalPaddingPx, codeVerticalPaddingPx, codeCornerRadiusPx) {
         Markwon.builder(context)
             .usePlugin(TablePlugin.create(context))
             .usePlugin(StrikethroughPlugin.create())
@@ -4706,20 +4609,48 @@ private fun MarkdownMessage(value: String, onOpenLink: (String) -> Unit, selecta
                         .headingTypeface(headingTypeface)
                         .codeTypeface(android.graphics.Typeface.MONOSPACE)
                         .headingBreakHeight(0)
-                        .blockQuoteColor(Color(0xFFE3D5C7).toArgb())
+                        .blockQuoteColor(rule.toArgb())
                         .blockQuoteWidth(2)
                         .codeTextColor(codeFg.toArgb())
-                        .codeBackgroundColor(codeBg.toArgb())
+                        .codeBackgroundColor(android.graphics.Color.TRANSPARENT)
+                        .codeBlockTextColor(codeFg.toArgb())
+                        .codeBlockBackgroundColor(android.graphics.Color.TRANSPARENT)
+                        .codeBlockTextSize(codeSizePx.toInt())
+                        .codeBlockMargin(with(context.resources.displayMetrics) { (14 * density).toInt() })
+                }
+                override fun configureSpansFactory(builder: MarkwonSpansFactory.Builder) {
+                    builder.setFactory(org.commonmark.node.FencedCodeBlock::class.java) { configuration, _ ->
+                        ChatCodeBlockSpan(configuration.theme(), codeBg.toArgb(), context.resources.displayMetrics.density)
+                    }
+                    builder.setFactory(org.commonmark.node.IndentedCodeBlock::class.java) { configuration, _ ->
+                        ChatCodeBlockSpan(configuration.theme(), codeBg.toArgb(), context.resources.displayMetrics.density)
+                    }
+                    builder.setFactory(Code::class.java) { _, _ -> RoundedInlineCodeSpan(
+                        codeBg.toArgb(), codeFg.toArgb(), codeSizePx,
+                        codeHorizontalPaddingPx, codeVerticalPaddingPx, codeCornerRadiusPx)
+                    }
                 }
             })
             .build()
     }
+    val source = remember(value) { visualizationPreviewLinks(value) }
+    val document = remember(source, markwon, parseCache) {
+        parseCache?.getOrParse(source) { markwon.parse(source) } ?: markwon.parse(source)
+    }
+    val rendered = remember(document, markwon) { markwon.render(document) }
     AndroidView(
         factory = { viewContext -> TextView(viewContext).apply {
+            layoutParams = android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT)
+            includeFontPadding = false
+            visibility = if (measurementOnly) android.view.View.INVISIBLE else android.view.View.VISIBLE
+            importantForAccessibility = if (measurementOnly) android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                else android.view.View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            letterSpacing = 0f
+            setPadding(0, 0, 0, 0)
             typeface = bodyTypeface
             setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, textSizePx)
             setTextColor(color.toArgb())
-            setLineSpacing(0f, 1.45f)
+            setLineSpacing((textSizePx * lineSpacing - paint.fontSpacing).coerceAtLeast(0f), 1f)
             setTextIsSelectable(selectable)
             isLongClickable = selectable
             movementMethod = LinkMovementMethod.getInstance()
@@ -4727,96 +4658,87 @@ private fun MarkdownMessage(value: String, onOpenLink: (String) -> Unit, selecta
             setOnTouchListener(MessageNavigationTouch { start, width, delta -> navigationTarget?.invoke(start, width, delta) })
         } },
         update = { textView ->
+            textView.visibility = if (measurementOnly) android.view.View.INVISIBLE else android.view.View.VISIBLE
             textView.typeface = bodyTypeface
+            textView.letterSpacing = 0f
             if (textView.isTextSelectable != selectable) {
                 textView.setTextIsSelectable(selectable)
                 textView.movementMethod = LinkMovementMethod.getInstance()
             }
             textView.isLongClickable = selectable
             textView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, textSizePx)
+            textView.typeface = bodyTypeface
+            textView.setLineSpacing((textSizePx * lineSpacing - textView.paint.fontSpacing).coerceAtLeast(0f), 1f)
             textView.setTextColor(color.toArgb())
             textView.setLinkTextColor(linkColor.toArgb())
-            markwon.setMarkdown(textView, filterGfmDisallowedHtml(repairCommonMarkdownSpacing(truncateChatText(visualizationPreviewLinks(value)))))
+            // Unrelated chat updates must not reset selection, spans or text layout.
+            if (textView.tag !== rendered) {
+                markwon.setParsedMarkdown(textView, rendered)
+                applyChatListAndWeightSpans(textView, headingTypeface)
+                textView.tag = rendered
+            }
         }
     )
 }
 
-/** Recover generated role labels that put whitespace before `**` and no separating space after it. */
-private fun repairCommonMarkdownSpacing(markdown: String): String =
-    Regex("(\\*\\*[^*\\n]+?[：:])[ \\t]+\\*\\*(?=\\S)").replace(markdown, "$1** ")
-        .let { normalized ->
-            // A space before the closing delimiter prevents CommonMark from recognizing bold text.
-            // Move it outside the delimiters so generated prose such as `**text. **next` renders bold.
-            Regex("(\\*\\*[^*\\n]+?)([ \\t]+)(\\*\\*)").replace(normalized) { match ->
-                "${match.groupValues[1]}${match.groupValues[3]}${match.groupValues[2]}"
-            }
+private class RoundedInlineCodeSpan(
+    private val backgroundColor: Int,
+    private val textColor: Int,
+    private val codeTextSize: Float,
+    private val horizontalPadding: Float,
+    private val verticalPadding: Float,
+    private val cornerRadius: Float
+) : ReplacementSpan() {
+
+    private fun codePaint(paint: android.graphics.Paint) = android.graphics.Paint(paint).apply {
+        typeface = android.graphics.Typeface.MONOSPACE
+        textSize = codeTextSize
+        color = textColor
+    }
+
+    override fun getSize(paint: android.graphics.Paint, text: CharSequence, start: Int, end: Int,
+                         fontMetrics: android.graphics.Paint.FontMetricsInt?): Int =
+        (codePaint(paint).measureText(text, start, end) + horizontalPadding * 2).roundToInt()
+
+    override fun draw(canvas: Canvas, text: CharSequence, start: Int, end: Int, x: Float, top: Int,
+                      y: Int, bottom: Int, paint: android.graphics.Paint) {
+        val codePaint = codePaint(paint)
+        val width = codePaint.measureText(text, start, end)
+        val metrics = codePaint.fontMetrics
+        val rectTop = y + metrics.ascent - verticalPadding
+        val rectBottom = y + metrics.descent + verticalPadding
+        val bgPaint = android.graphics.Paint(paint).apply {
+            color = backgroundColor
+            style = android.graphics.Paint.Style.FILL
         }
-
-
-
-private val disallowedGfmHtmlTag = Regex(
-    "(?i)</?(?:title|textarea|style|xmp|iframe|noembed|noframes|script|plaintext)(?:\\s[^<>]*?)?\\s*/?>"
-)
-
-/** GFM tagfilter: keep prohibited raw tags visible as text instead of handing them to HTML rendering. */
-private fun filterGfmDisallowedHtml(markdown: String): String {
-    val fenced = Regex("^ {0,3}(`{3,}|~{3,})")
-    var fenceChar: Char? = null
-    var fenceSize = 0
-    return markdown.lineSequence().map { line ->
-        val start = fenced.find(line)
-        if (fenceChar == null && start != null) {
-            fenceChar = start.groupValues[1].first()
-            fenceSize = start.groupValues[1].length
-            line
-        } else if (fenceChar != null) {
-            val marker = fenceChar!!
-            val closing = line.trimStart().takeWhile { it == marker }.length >= fenceSize &&
-                line.trimStart().firstOrNull() == marker && line.trimStart().dropWhile { it == marker }.isBlank()
-            if (closing) { fenceChar = null; fenceSize = 0 }
-            line
-        } else {
-            // Inline code is opaque to HTML parsing, so leave any tag-like text inside it untouched.
-            val codeSpans = Regex("(`+)(.*?)\\1").findAll(line).toList()
-            if (codeSpans.isEmpty()) escapeDisallowedHtmlTags(line)
-            else buildString {
-                var cursor = 0
-                for (span in codeSpans) {
-                    append(escapeDisallowedHtmlTags(line.substring(cursor, span.range.first)))
-                    append(span.value)
-                    cursor = span.range.last + 1
-                }
-                append(escapeDisallowedHtmlTags(line.substring(cursor)))
-            }
-        }
-    }.joinToString("\r\n")
+        canvas.drawRoundRect(x, rectTop, x + width + horizontalPadding * 2, rectBottom,
+            cornerRadius, cornerRadius, bgPaint)
+        canvas.drawText(text, start, end, x + horizontalPadding, y.toFloat(), codePaint)
+    }
 }
 
-private fun escapeDisallowedHtmlTags(value: String): String = disallowedGfmHtmlTag.replace(value) { match ->
-    "&lt;" + match.value.substring(1, match.value.length - 1) + "&gt;"
-}
 
 @Composable
 private fun TimelineError(line: ChatLine) {
     var expanded by remember(line.id) { mutableStateOf(false) }
-    val errorAccent = MaterialTheme.colorScheme.error.copy(alpha = 0.76f)
-    val errorTint = MaterialTheme.colorScheme.error.copy(alpha = 0.09f)
+    val errorAccent = ChatPalette.failure
+    val errorTint = Color.Transparent
     Column(horizontalAlignment = Alignment.Start, verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier.animateContentSize(tween(180))) {
         Surface(onClick = { expanded = !expanded }, color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(13.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+            border = null) {
             Row(Modifier.padding(horizontal = 12.dp).heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 Box(Modifier.size(20.dp).background(errorTint, RoundedCornerShape(6.dp)),
-                    contentAlignment = Alignment.Center) { Text("!", color = errorAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
-                Text(line.stage.ifBlank { "任务出现异常" }, Modifier.weight(1f), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(if (expanded) "⌃" else "⌄", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    contentAlignment = Alignment.Center) { Text("!", color = errorAccent, fontSize = 12.sp, fontWeight = FontWeight.Medium) }
+                Text(line.stage.ifBlank { "任务出现异常" }, Modifier.weight(1f), fontSize = 12.sp, color = ChatPalette.failure)
+                Text(if (expanded) "⌃" else "⌄", fontSize = 13.sp, color = ChatPalette.failure)
             }
         }
-        AnimatedVisibility(expanded, enter = fadeIn(tween(140)) + expandVertically(),
-            exit = fadeOut(tween(100)) + shrinkVertically()) {
+        AnimatedVisibility(expanded, enter = fadeIn(tween(140)) + processExpandTransition(LocalReduceMotion.current),
+            exit = fadeOut(tween(100)) + processCollapseTransition(LocalReduceMotion.current)) {
             SelectionContainer {
-                Text(line.text, Modifier.fillMaxWidth().padding(horizontal = 4.dp), fontSize = 13.sp, lineHeight = 21.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(line.text, Modifier.fillMaxWidth().padding(horizontal = 4.dp), fontSize = 13.sp, lineHeight = 21.sp, color = ChatPalette.failure)
             }
         }
     }
@@ -4826,8 +4748,8 @@ private fun TimelineError(line: ChatLine) {
 private fun TimelineErrorGroup(line: ChatLine) {
     val errors = line.processItems
     var expanded by rememberSaveable(line.id) { mutableStateOf(false) }
-    val errorAccent = MaterialTheme.colorScheme.error.copy(alpha = 0.76f)
-    val errorTint = MaterialTheme.colorScheme.error.copy(alpha = 0.09f)
+    val errorAccent = ChatPalette.failure
+    val errorTint = Color.Transparent
     Column(
         horizontalAlignment = Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -4837,7 +4759,7 @@ private fun TimelineErrorGroup(line: ChatLine) {
             onClick = { expanded = !expanded },
             color = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(13.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            border = null
         ) {
             Row(
                 Modifier.padding(horizontal = 12.dp).heightIn(min = 44.dp),
@@ -4848,36 +4770,35 @@ private fun TimelineErrorGroup(line: ChatLine) {
                     Modifier.size(20.dp).background(errorTint, RoundedCornerShape(6.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("!", color = errorAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("!", color = errorAccent, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
                         line.stage.ifBlank { "任务出现异常" },
                         fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = ChatPalette.failure,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         "${errors.size} 条错误 · ${if (expanded) "已展开" else "已折叠"}",
                         fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = ChatPalette.failure
                     )
                 }
-                Text(if (expanded) "⌃" else "⌄", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(if (expanded) "⌃" else "⌄", fontSize = 13.sp, color = ChatPalette.failure)
             }
         }
         AnimatedVisibility(
             expanded,
-            enter = fadeIn(tween(140)) + expandVertically(),
-            exit = fadeOut(tween(100)) + shrinkVertically()
+            enter = fadeIn(tween(140)) + processExpandTransition(LocalReduceMotion.current),
+            exit = fadeOut(tween(100)) + processCollapseTransition(LocalReduceMotion.current)
         ) {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 errors.forEachIndexed { index, error ->
                     Surface(
                         color = MaterialTheme.colorScheme.surface,
                         shape = RoundedCornerShape(11.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.72f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
@@ -4887,14 +4808,14 @@ private fun TimelineErrorGroup(line: ChatLine) {
                                 Box(Modifier.size(16.dp).background(errorTint, RoundedCornerShape(5.dp)),
                                     contentAlignment = Alignment.Center) {
                                     Text("!", color = errorAccent, fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold)
+                                        fontWeight = FontWeight.Medium)
                                 }
                                 Text("第 ${index + 1} 条", fontSize = 11.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    color = ChatPalette.failure)
                             }
                             SelectionContainer {
                                 Text(error.text, Modifier.fillMaxWidth(), fontSize = 13.sp, lineHeight = 21.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    color = ChatPalette.failure)
                             }
                         }
                     }
@@ -4905,7 +4826,7 @@ private fun TimelineErrorGroup(line: ChatLine) {
 }
 
 @Composable
-private fun ReleaseHistoryDialog(vm: MobileViewModel, install: (java.io.File) -> Unit) {
+internal fun ReleaseHistoryPage(vm: MobileViewModel, onBack: () -> Unit, install: (java.io.File) -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val exportBusy = vm.historyExportBusy
     val exportMessage = vm.historyExportMessage
@@ -4915,26 +4836,28 @@ private fun ReleaseHistoryDialog(vm: MobileViewModel, install: (java.io.File) ->
         val downloaded = vm.historicalDownload
         if (uri != null && downloaded != null) vm.exportHistory(uri, downloaded)
     }
-    AlertDialog(
-        onDismissRequest = vm::dismissHistory,
-        shape = RoundedCornerShape(16.dp),
-        containerColor = MaterialTheme.colorScheme.surface,
-        title = { Text("历史版本与恢复下载", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+    SettingsDetail(
+        onDismissRequest = onBack,
+        title = "历史版本与恢复下载",
         text = {
-            Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
+            Column(Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("当前版本 " + BuildConfig.VERSION_NAME)
                 Text("通过独立 SSH 下载，不依赖 Codex 连接。", fontSize = 12.sp)
-                if (vm.historyBusy || exportBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if ((vm.historyBusy && vm.historyProgress == null) || exportBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                vm.historyProgress?.let { progress ->
+                    Text(progress.description, fontSize = 12.sp)
+                    if (vm.historyBusy) LinearProgressIndicator(progress = { progress.fraction ?: 0f }, modifier = Modifier.fillMaxWidth())
+                }
                 if (vm.historyMessage.isNotBlank()) Text(vm.historyMessage, fontSize = 12.sp)
                 ErrorText(vm.historyError)
                 if (exportMessage.isNotBlank()) Text(exportMessage, fontSize = 12.sp)
                 vm.historicalDownload?.let { downloaded ->
-                    Text("已下载 " + downloaded.info.versionName, fontWeight = FontWeight.SemiBold)
+                    Text("已下载 " + downloaded.info.versionName, fontWeight = FontWeight.Medium)
                     if (downloaded.info.versionCode < BuildConfig.VERSION_CODE) {
                         Text("这是旧版原包。Android 通常禁止直接覆盖降级，系统可能拒绝安装。卸载会删除本机私钥配置和缓存；请先妥善备份，服务器对话仍会保留。", fontSize = 12.sp)
                     }
-                    Row {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(enabled = !vm.historyBusy && !exportBusy, onClick = {
                             saveApk.launch("Andri-Android-" + downloaded.info.versionName + ".apk")
                         }) { ActionLabel("save", "保存 APK") }
@@ -4959,22 +4882,17 @@ private fun ReleaseHistoryDialog(vm: MobileViewModel, install: (java.io.File) ->
                 }
             }
         },
-        confirmButton = { TextButton(vm::refreshHistory, enabled = !vm.historyBusy && !exportBusy) { ActionLabel("refresh", "刷新列表") } },
-        dismissButton = { TextButton(vm::dismissHistory) { ActionLabel(null, if (vm.historyBusy) "取消" else "关闭") } }
+        confirmButton = { TextButton(vm::refreshHistory, enabled = !vm.historyBusy && !exportBusy) { ActionLabel("refresh", "刷新列表") } }
     )
 }
 
 @Composable
-private fun UpdateDialog(vm: MobileViewModel, install: (java.io.File) -> Unit) {
-    AlertDialog(
-        onDismissRequest = vm::dismissUpdate,
-        shape = RoundedCornerShape(16.dp),
-        containerColor = MaterialTheme.colorScheme.surface,
-        title = { Text("应用更新", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+internal fun UpdatePage(vm: MobileViewModel, onBack: () -> Unit, install: (java.io.File) -> Unit) {
+    SettingsDetail(
+        onDismissRequest = onBack,
+        title = "应用更新",
         text = {
-            // Keep the action buttons reachable while allowing the complete release
-            // notes to be read inside the dialog when a version has a long changelog.
-            Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
+            Column(Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("当前版本 " + BuildConfig.VERSION_NAME)
                 TextButton(vm::openHistory) { ActionLabel("history", "历史版本与恢复下载") }
@@ -4984,10 +4902,15 @@ private fun UpdateDialog(vm: MobileViewModel, install: (java.io.File) -> Unit) {
                     if (info.notes.isNotBlank()) SelectionContainer {
                         Text(info.notes, Modifier.fillMaxWidth(), lineHeight = 19.sp)
                     }
-                    Text("安装包约 " + (info.sizeBytes / 1024 / 1024) + " MB，通过 SSH 下载。")
+                    Text("安装包约 " + (info.sizeBytes / 1024 / 1024) + " MB，支持断点续传。")
                     Text("首次安装需允许此来源安装应用；授权后返回这里，再点「安装更新」。系统会要求你确认安装。")
                 }
-                if (vm.updateBusy) SmallProgress("正在下载并校验更新")
+                vm.updateProgress?.let { progress ->
+                    Text(progress.description, fontSize = 12.sp)
+                    if (vm.updateBusy && progress.total > 0) LinearProgressIndicator(
+                        progress = { progress.fraction ?: 0f }, modifier = Modifier.fillMaxWidth())
+                }
+                if (vm.updateBusy && vm.updateProgress?.total?.let { it > 0 } != true) SmallProgress("正在准备更新")
                 if (vm.updateFile != null) Text("版本 " + vm.updateInfo?.versionName.orEmpty() + " 下载完成，已验证包名、版本、SHA-256 和应用签名。")
                 ErrorText(vm.updateError)
             }
@@ -4999,10 +4922,7 @@ private fun UpdateDialog(vm: MobileViewModel, install: (java.io.File) -> Unit) {
             }) { ActionLabel(if (vm.updateFile == null) "download" else "upload", if (vm.updateFile == null) "下载更新" else "安装更新") }
             else if (vm.updateError.isNotBlank()) TextButton(enabled = !vm.updateBusy && !vm.updateChecking,
                 onClick = { vm.checkForUpdate(manual = true) }) { ActionLabel("refresh", "重新检查") }
-            else TextButton(vm::dismissUpdate) { ActionLabel(null, "知道了") }
-        },
-        dismissButton = {
-            if (vm.updateInfo != null) TextButton(vm::dismissUpdate) { ActionLabel(null, "稍后") }
+            else TextButton(onClick = { vm.checkForUpdate(manual = true) }, enabled = !vm.updateChecking) { ActionLabel("refresh", "检查更新") }
         }
     )
 }
@@ -5024,7 +4944,7 @@ private fun RequestDialog(vm: MobileViewModel, request: JSONObject) {
         onDismissRequest = vm::dismissPendingRequest,
         shape = RoundedCornerShape(16.dp),
         containerColor = MaterialTheme.colorScheme.surface,
-        title = { Text(if (userInput) "需要你的回答" else "需要你的批准", fontWeight = FontWeight.SemiBold) },
+        title = { Text(if (userInput) "需要你的回答" else "需要你的批准", fontWeight = FontWeight.Medium) },
         text = {
             Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -5125,7 +5045,7 @@ private fun ManagerScreen(vm: MobileViewModel) {
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(vm::closeManagerPage, Modifier.semantics { contentDescription = "返回对话" }) { LineIcon("back") }
-            Text("任务管家", Modifier.weight(1f), fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+            Text("任务管家", Modifier.weight(1f), fontSize = 19.sp, fontWeight = FontWeight.Medium)
             TextButton({ createSchedule = true }, enabled = vm.connected && !vm.scheduleBusy) {
                 ActionLabel("plus", "定时任务", fontSize = 12.sp)
             }
@@ -5162,7 +5082,7 @@ private fun ManagerScreen(vm: MobileViewModel) {
                         listOf("检查记录" to overview.recordCount, "已发起跟进" to overview.followupCount, "待处理" to overview.attentionCount).forEach { (label, count) ->
                             Surface(Modifier.weight(1f), shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surface) {
                                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text(count.toString(), fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(count.toString(), fontSize = 24.sp, fontWeight = FontWeight.Medium)
                                     Text(label, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
@@ -5175,7 +5095,7 @@ private fun ManagerScreen(vm: MobileViewModel) {
             item("manager-schedules-heading") {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text("定时任务", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Text("定时任务", fontSize = 15.sp, fontWeight = FontWeight.Medium)
                         Text("由项目服务按时提交到选定的持久会话。", fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -5232,7 +5152,7 @@ private fun ManagerScreen(vm: MobileViewModel) {
             }
             item("manager-history-heading") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("工作记录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text("工作记录", fontSize = 15.sp, fontWeight = FontWeight.Medium)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("全部", "已跟进", "待处理").forEach { name ->
                             FilterChip(selected = filter == name, onClick = { filter = name }, label = { Text(name, fontSize = 12.sp) })
@@ -5270,7 +5190,7 @@ private fun ManagerScheduledTaskCard(task: ScheduledTask, threadTitle: String, b
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(task.title, Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                Text(task.title, Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.Medium,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text(scheduledTaskStateLabel(task.state), fontSize = 11.sp,
                     color = if (task.state in setOf("needs_attention", "delivery_unknown", "unsupported"))
@@ -5365,7 +5285,7 @@ private fun CreateScheduledTaskDialog(vm: MobileViewModel, onDismiss: () -> Unit
 @Composable
 private fun ManagerInboxHeading(title: String, count: Int, expanded: Boolean, onToggle: () -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        Text(title, fontSize = 16.sp, fontWeight = FontWeight.Medium)
         Text("  $count", fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
         Spacer(Modifier.weight(1f))
         TextButton(onToggle) { Text(if (expanded) "收起" else "展开", fontSize = 12.sp) }
@@ -5390,7 +5310,7 @@ private fun ManagerInboxCard(vm: MobileViewModel, item: ManagerInboxItem) {
                 Text(remember(item.created) { java.text.SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(java.util.Date(item.created)) },
                     fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Text(item.title.ifBlank { "未命名任务" }, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Text(item.title.ifBlank { "未命名任务" }, fontSize = 14.sp, fontWeight = FontWeight.Medium)
             SelectionContainer {
                 Text(item.message.ifBlank { "管家暂未返回详细说明，请打开原任务核对。" }, fontSize = 13.sp, lineHeight = 21.sp,
                     maxLines = if (question || expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis)
@@ -5424,7 +5344,7 @@ private fun ManagerEventCard(vm: MobileViewModel, event: ManagerEvent) {
                 Text(remember(event.created) { java.text.SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(java.util.Date(event.created)) },
                     fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Text(event.title.ifBlank { "未命名任务" }, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(event.title.ifBlank { "未命名任务" }, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(event.summary.ifBlank { "等待管家完成判断。" }, fontSize = 13.sp, lineHeight = 21.sp,
                 maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis)
             if (event.outcome.isNotBlank()) Text("后续情况：${event.outcome}", fontSize = 12.sp, lineHeight = 20.sp,
@@ -5433,11 +5353,11 @@ private fun ManagerEventCard(vm: MobileViewModel, event: ManagerEvent) {
             AnimatedVisibility(expanded) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (event.followup.isNotBlank()) {
-                        Text("跟进要求", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text("跟进要求", fontSize = 12.sp, fontWeight = FontWeight.Medium)
                         Text(event.followup, fontSize = 12.sp, lineHeight = 20.sp)
                     }
                     if (event.inspectionSummary.isNotBlank()) {
-                        Text("独立检查", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text("独立检查", fontSize = 12.sp, fontWeight = FontWeight.Medium)
                         Text(event.inspectionSummary, fontSize = 12.sp, lineHeight = 20.sp)
                         event.inspectionLimitations.forEach { Text(it, fontSize = 11.sp, lineHeight = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     }
@@ -5461,7 +5381,7 @@ private fun ManagerEventCard(vm: MobileViewModel, event: ManagerEvent) {
 private fun MonitorFollowupRecord(line: ChatLine, thread: CodexThread, vm: MobileViewModel, active: Boolean, onOpenLink: (String) -> Unit) {
     var expanded by rememberSaveable(line.id) { mutableStateOf(false) }
     Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(15.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+        border = null) {
         Column(Modifier.fillMaxWidth()) {
             Surface(onClick = { expanded = !expanded }, color = Color.Transparent) {
                 Row(Modifier.fillMaxWidth().padding(13.dp), verticalAlignment = Alignment.CenterVertically,
@@ -5469,7 +5389,7 @@ private fun MonitorFollowupRecord(line: ChatLine, thread: CodexThread, vm: Mobil
                     LineIcon("manager", Modifier.size(23.dp), MaterialTheme.colorScheme.primary)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("管家跟进", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text("管家跟进", fontSize = 13.sp, fontWeight = FontWeight.Medium)
                             if (active) SmallProgress("进行中")
                             else Text(when (line.status) { "failed" -> "遇到问题"; "interrupted" -> "已中断"; else -> "跟进记录" },
                                 fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -5486,15 +5406,21 @@ private fun MonitorFollowupRecord(line: ChatLine, thread: CodexThread, vm: Mobil
                     foldCompletedProcessLines(line.processItems, vm.running[thread.id], active).forEach { item ->
                         when (item.role) {
                             "user" -> {
-                                Text("跟进要求", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text("跟进要求", fontSize = 12.sp, fontWeight = FontWeight.Medium)
                                 ChatMarkdown(monitorFollowupText(item.text), vm, thread.cwd, onOpenLink)
                             }
                             "thought", "tool" -> TimelineOutput(item, vm, onOpenLink)
-                            else -> SmoothAssistantMessage(item, vm, onOpenLink, canCopy = !active && item.phase != "commentary")
+                            else -> AssistantMessage(item, vm, onOpenLink, canCopy = !active && item.phase != "commentary")
                         }
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun SettingsEntry() {
+    val openSettings = LocalOpenSettings.current
+    TextButton(onClick = openSettings) { Text("设置") }
 }

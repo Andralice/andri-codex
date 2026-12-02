@@ -1,0 +1,9 @@
+[Unit]
+Description=Bounded Andri builds, separate from chat tasks
+
+[Slice]
+MemoryAccounting=yes
+MemoryHigh=3G
+MemoryMax=4G
+MemorySwapMax=1G
+TasksMax=512

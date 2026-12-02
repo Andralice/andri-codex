@@ -7,7 +7,6 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
@@ -26,11 +25,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 internal fun BackgroundConnectionSettingsButton() {
     var open by remember { mutableStateOf(false) }
     TextButton(onClick = { open = true }) { ActionLabel("settings", "后台连接设置") }
-    if (open) BackgroundConnectionSettingsDialog { open = false }
+    if (open) BackgroundConnectionSettingsPage { open = false }
 }
 
 @Composable
-internal fun BackgroundConnectionSettingsDialog(onDismiss: () -> Unit) {
+internal fun BackgroundConnectionSettingsPage(onDismiss: () -> Unit) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val powerManager = remember(context) { context.getSystemService(PowerManager::class.java) }
@@ -62,7 +61,7 @@ internal fun BackgroundConnectionSettingsDialog(onDismiss: () -> Unit) {
     }
     SettingsDetail(
         onDismissRequest = onDismiss,
-        title = { Text("后台连接") },
+        title = "后台连接",
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("连接后，Andri 会通过常驻通知维持连接，并在连接中断后自动重试。长时间后台连接会增加耗电。")

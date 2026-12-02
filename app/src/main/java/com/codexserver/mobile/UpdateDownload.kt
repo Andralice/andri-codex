@@ -18,6 +18,7 @@ internal suspend fun downloadCurrentUpdate(
 ): DownloadedUpdate? {
     val info = readLatest() ?: return null
     val file = File(directory, "update-${info.versionCode}-${info.sha256}.apk")
+    var verified = false
     try {
         check(directory.isDirectory || directory.mkdirs()) { "无法创建更新目录" }
 
@@ -27,6 +28,7 @@ internal suspend fun downloadCurrentUpdate(
         if (file.isFile) {
             val cached = try {
                 verify(file, info)
+                verified = true
                 DownloadedUpdate(info, file)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -35,7 +37,7 @@ internal suspend fun downloadCurrentUpdate(
             }
             if (cached != null) {
                 val latest = readLatest()
-                if (latest != null && info.samePackage(latest)) return cached
+                if (latest != null && info.samePackage(latest)) { clearUpdatePartial(file); return cached }
                 // Do not fetch a package that was superseded (or whose live
                 // manifest could not be confirmed) just because an older cache
                 // file happened to be present.
@@ -47,6 +49,7 @@ internal suspend fun downloadCurrentUpdate(
 
         download(info, file)
         verify(file, info)
+        verified = true
         val latest = readLatest()
         if (latest == null || !info.samePackage(latest)) {
             file.delete()
@@ -54,7 +57,9 @@ internal suspend fun downloadCurrentUpdate(
         }
         return DownloadedUpdate(info, file)
     } catch (e: Exception) {
-        file.delete()
+        // Cancellation and a failed final manifest request must not waste the
+        // transfer. Every reuse and installation still validates the package.
+        if (!verified && e !is CancellationException) file.delete()
         throw e
     }
 }

@@ -33,9 +33,12 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import android.util.Base64
+import com.jcraft.jsch.KeyPair
+import com.jcraft.jsch.JSch
 
 data class ImageAttachment(val dataUrl: String, val label: String)
 data class IncomingImage(val bytes: ByteArray, val mimeType: String, val label: String)
@@ -52,11 +55,31 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     private data class BufferedAgentDelta(val turnId: String, val text: StringBuilder, var origin: JSONObject? = null)
 
     companion object {
-        const val UPDATE_MANIFEST = "/home/ubuntu/codex/mobile-client/releases/latest.json"
+        const val UPDATE_MANIFEST = "latest.json"
         const val PENDING_SHARED_FILES = "__pending_shared_files__"
         const val RECENT_THREAD_PRELOAD_LIMIT = 5
         val FALLBACK_MODELS = listOf("gpt-6-luna", "gpt-6.1-sol")
     }
+    private val authApi = AuthApi(application)
+    internal var authUser by mutableStateOf<AuthUser?>(null)
+        private set
+    internal var authProfiles by mutableStateOf<List<ServerProfile>>(emptyList())
+        private set
+    internal var managedMembers by mutableStateOf<List<ManagedMember>>(emptyList())
+        private set
+    internal var managedMembersBusy by mutableStateOf(false)
+        private set
+    var authLoading by mutableStateOf(true)
+        private set
+    var authBusy by mutableStateOf(false)
+        private set
+    var authError by mutableStateOf("")
+        private set
+    var selectedProfileId by mutableStateOf("")
+        private set
+    val authenticated: Boolean get() = authUser != null
+    internal val canRetryAuthentication: Boolean get() = authApi.hasRefreshToken()
+    internal val selectedProfile: ServerProfile? get() = authProfiles.firstOrNull { it.id == selectedProfileId }
     private val settings = application.getSharedPreferences("connection", 0)
     private val updateReminders = UpdateReminderPolicy(
         read = { settings.getStringSet("update.remindedVersions", emptySet()).orEmpty().toSet() },
@@ -116,6 +139,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
             appendLine("当前项目目录：$project")
+            appendLine(INLINE_PAGE_INSTRUCTIONS)
             if (includeActionInstructions && hasNativeWorkspaceTools(id)) {
                 appendLine("你可以直接调用 workspace_get_state 获取此手机工作区的最新标签与页面状态；调用 workspace_open 可打开文件、目录或网页。若要测试此 Codex 服务器上的前端（包括服务器 localhost），优先用 server_browser_open、server_browser_inspect、server_browser_click/fill/press/scroll、server_browser_screenshot 等服务端浏览器工具；它们不依赖手机 WebView。workspace_browser 用于测试手机工作区 WebView 中的网页。打开与浏览器操作会直接执行，不需要再次询问用户。")
             } else if (includeActionInstructions && mailboxPrefix != null) {
@@ -340,6 +364,8 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         ?.also { pendingMediaExport = null }
     internal var mediaCacheRevision by mutableIntStateOf(0)
         private set
+    private var chatImageFileOwner: SshCodexClient? = null
+    private val chatImageFiles = linkedMapOf<String, File>()
     internal fun mediaDownloadFor(key: String): MediaDownloadState = mediaDownloads[key]
         ?: MediaDownloadState(saved = settings.contains("media.saved.$key"))
 
@@ -488,7 +514,11 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
     private var cacheWriteJob: Job? = null
-    private val secrets = runCatching { SecureStore(application) }.getOrNull()
+    private fun secretsForProfile(profileId: String = selectedProfileId): SecureStore? {
+        val account = authUser?.id ?: return null
+        if (profileId.isBlank()) return null
+        return runCatching { SecureStore(getApplication(), "profile-$account-$profileId") }.getOrNull()
+    }
     internal var modelRoute by mutableStateOf("")
     internal var modelRouteBusy by mutableStateOf(false)
     internal var modelRouteMessage by mutableStateOf("")
@@ -497,6 +527,10 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     internal var modelProvidersMessage by mutableStateOf("")
 
     internal fun changeModelRoute(action: String) {
+        if (authUser?.isOwner != true) {
+            modelRouteMessage = "只有所有者账号可以管理服务器级模型路线。"
+            return
+        }
         val connection = client ?: run { modelRouteMessage = "请先连接服务器。"; return }
         if (modelRouteBusy) return
         val command = modelRouteCommand(action)
@@ -504,7 +538,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         modelRouteMessage = ""
         viewModelScope.launch {
             try {
-                val result = connection.executeWorkspaceCommand(WORKSPACE_ROOT, command)
+                val result = connection.executeWorkspaceCommand(workspaceRoot, command)
                 requireCurrent(connection)
                 modelRoute = parseModelRoute(result)
                 modelRouteMessage = if (action == "status") "已读取服务器当前配置。" else
@@ -572,15 +606,20 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 modelProvidersMessage = "已切换供应商。服务器会等当前任务结束后安全重启。"
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
-                modelProvidersMessage = failure.message ?: "切换供应商失败。"
+                modelProvidersMessage = failure.message ?: "供应商切换失败。"
             } finally { modelProvidersBusy = false }
         }
     }
 
-    var host by mutableStateOf(settings.getString("host", "113.142.217.35").orEmpty())
-    var port by mutableStateOf(settings.getString("port", "49904").orEmpty())
-    var username by mutableStateOf(settings.getString("username", "ubuntu").orEmpty())
-    var cwd by mutableStateOf(settings.getString("cwd", WORKSPACE_ROOT).orEmpty().let { if (it.isBlank() || it.trimEnd('/') == "/home/ubuntu") WORKSPACE_ROOT else it })
+    var host by mutableStateOf("")
+        private set
+    var port by mutableStateOf("22")
+        private set
+    var username by mutableStateOf("")
+        private set
+    var workspaceRoot by mutableStateOf(WORKSPACE_ROOT)
+        private set
+    var cwd by mutableStateOf(WORKSPACE_ROOT)
     private var defaultMode by mutableStateOf(runCatching { ExecutionMode.valueOf(settings.getString("executionMode", "ASK").orEmpty()) }.getOrDefault(ExecutionMode.ASK))
     private val threadExecution = mutableStateMapOf<String, ExecutionOptions>()
     private val taskStatuses = mutableStateMapOf<String, String>()
@@ -605,7 +644,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     private val pendingChatDiagnosticReasons = mutableMapOf<String, String>()
     private var threadSelectionGeneration = 0
     private val threadNames = ConcurrentHashMap<String, String>()
-    private val titleGenerationStarted = ConcurrentHashMap.newKeySet<String>()
+    private val threadTitleGenerator = ThreadTitleGenerator()
     var workspaceListing by mutableStateOf<RemoteDirectory?>(null)
         private set
     var workspaceBusy by mutableStateOf(false)
@@ -641,8 +680,9 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         private set
     var requestError by mutableStateOf("")
         private set
-    var privateKey by mutableStateOf(runCatching { secrets?.get("privateKey") }.getOrNull().orEmpty())
-    var passphrase by mutableStateOf(runCatching { secrets?.get("passphrase") }.getOrNull().orEmpty())
+    var privateKey by mutableStateOf("")
+        private set
+    var passphrase by mutableStateOf("")
     var connected by mutableStateOf(false)
         private set
     var hasCachedSession by mutableStateOf(false)
@@ -668,7 +708,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     var synchronizing by mutableStateOf(false)
         private set
     var status by mutableStateOf("通过 SSH 连接服务器，管理多个 Andri 长对话")
-    var error by mutableStateOf(if (secrets == null) "手机安全存储不可用；本次连接仍可使用，密钥不会持久保存" else "")
+    var error by mutableStateOf("")
     var model by mutableStateOf("gpt-6-luna")
     private var defaultReasoningEffort by mutableStateOf(settings.getString("reasoningEffort", "medium").orEmpty().ifBlank { "medium" })
     var threadSearch by mutableStateOf("")
@@ -904,6 +944,8 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         private set
     var updateBusy by mutableStateOf(false)
         private set
+    internal var updateProgress by mutableStateOf<MediaTransferProgress?>(null)
+        private set
     var updateError by mutableStateOf("")
         private set
     private var downloadedUpdate by mutableStateOf<DownloadedUpdate?>(null)
@@ -921,6 +963,8 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     var historyReleases by mutableStateOf<List<UpdateInfo>>(emptyList())
         private set
     var historyBusy by mutableStateOf(false)
+        private set
+    internal var historyProgress by mutableStateOf<MediaTransferProgress?>(null)
         private set
     var historyError by mutableStateOf("")
         private set
@@ -959,11 +1003,300 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     private var uploadedConnectionTimingId: String? = null
     private fun connectionTime() = System.nanoTime() / 1_000_000
     private var reconnectOnForeground by mutableStateOf(settings.getBoolean("autoReconnect", privateKey.isNotBlank()))
-    val recoveringConnection: Boolean get() = !connected && reconnectOnForeground && privateKey.isNotBlank()
+    val recoveringConnection: Boolean get() = authUser != null && !connected && reconnectOnForeground && privateKey.isNotBlank()
     val queueSubmitting = mutableStateListOf<String>()
     val activeThread: CodexThread? get() = threads.firstOrNull { it.id == activeId }
 
+    fun login(username: String, password: String) {
+        if (authBusy) return
+        if (!authApi.configured) {
+            authError = "登录服务尚未配置，请联系管理员安装正式客户端。"
+            return
+        }
+        authBusy = true
+        authError = ""
+        val previousAccountId = authApi.currentAccountId()
+        viewModelScope.launch {
+            try {
+                val result = authApi.login(username, password)
+                acceptAuth(result, previousAccountId)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                authError = failure.message ?: "登录失败，请检查账号和网络。"
+            } finally {
+                authBusy = false
+            }
+        }
+    }
+
+    private fun restoreAuthentication() {
+        if (!authApi.hasRefreshToken()) {
+            reconnectOnForeground = false
+            settings.edit().putBoolean("autoReconnect", false).apply()
+            ConnectionKeepAliveService.release(getApplication())
+            authLoading = false
+            return
+        }
+        val previousAccountId = authApi.currentAccountId()
+        viewModelScope.launch {
+            try {
+                acceptAuth(authApi.restore(), previousAccountId)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                val expired = failure is AuthHttpException && failure.statusCode == 401
+                if (expired) authApi.clearLocalTokens()
+                authError = if (expired) "登录状态已失效，请重新登录。"
+                    else failure.message ?: "暂时无法恢复登录，请检查网络后重试。"
+                if (expired) {
+                    reconnectOnForeground = false
+                    settings.edit().putBoolean("autoReconnect", false).apply()
+                    ConnectionKeepAliveService.release(getApplication())
+                }
+            } finally {
+                authLoading = false
+            }
+        }
+    }
+
+    internal fun retryRestoreAuthentication() {
+        if (authLoading || authUser != null || !authApi.hasRefreshToken()) return
+        authLoading = true
+        authError = ""
+        restoreAuthentication()
+    }
+
+    private fun acceptAuth(result: AuthResult, previousAccountId: String) {
+        val switching = previousAccountId.isNotBlank() && previousAccountId != result.user.id
+        val firstMemberLogin = previousAccountId.isBlank() && result.user.role == "member"
+        if (switching || firstMemberLogin) clearAccountLocalState()
+        authUser = result.user
+        authProfiles = result.profiles
+        selectedProfileId = ""
+        val lastProfile = settings.getString("auth.profile.${result.user.id}", "").orEmpty()
+        val selected = if (result.user.role == "member") {
+            result.profiles.firstOrNull { it.id == "andri-workspace" }
+        } else {
+            result.profiles.firstOrNull { it.id == lastProfile } ?: result.profiles.firstOrNull()
+        }
+        if (selected != null) selectServerProfile(selected.id)
+        authLoading = false
+        authError = ""
+        if (result.user.isOwner) refreshManagedMembers()
+        if (firstMemberLogin || previousAccountId.isBlank()) {
+            // Legacy installs may contain a key not bound to an authenticated profile.
+            runCatching { SecureStore(getApplication(), "legacy").clear() }
+        }
+        // Friends always enter their isolated Andri workspace. Their SSH identity
+        // is created and provisioned automatically on the device; no key picker or
+        // server selection is part of the member login flow.
+        if (result.user.role == "member" && selectedProfile?.id == "andri-workspace") {
+            connect(automatic = true)
+        } else if (result.user.isOwner && reconnectOnForeground && privateKey.isNotBlank()) {
+            // The installer can recreate the app process. Restore the owner SSH
+            // connection after token/profile restoration instead of leaving the
+            // user on a stale connected screen until they disconnect manually.
+            connect(automatic = true)
+        }
+    }
+
+    private fun generateMemberSshIdentity(): Pair<String, String> {
+        val pair = KeyPair.genKeyPair(JSch(), KeyPair.RSA, 3072)
+        try {
+            val privateKeyBytes = ByteArrayOutputStream().apply { pair.writePrivateKey(this) }.toByteArray()
+            val publicBlob = pair.publicKeyBlob ?: error("无法创建 SSH 公钥")
+            require(publicBlob.size >= 8) { "SSH 公钥格式无效" }
+            val typeLength = java.nio.ByteBuffer.wrap(publicBlob, 0, 4).int
+            require(typeLength in 1..64 && publicBlob.size > typeLength + 4) { "SSH 公钥格式无效" }
+            val type = publicBlob.copyOfRange(4, typeLength + 4).toString(Charsets.US_ASCII)
+            val publicKey = "$type ${Base64.encodeToString(publicBlob, Base64.NO_WRAP)} andri-mobile"
+            return String(privateKeyBytes, Charsets.US_ASCII) to publicKey
+        } finally {
+            pair.dispose()
+        }
+    }
+
+    private fun publicKeyForPrivateKey(value: String, secret: String): String {
+        val pair = KeyPair.load(JSch(), value.toByteArray(Charsets.UTF_8), null)
+        if (pair.isEncrypted && !pair.decrypt(secret.toByteArray(Charsets.UTF_8))) {
+            throw IllegalArgumentException("SSH 私钥口令不正确")
+        }
+        val blob = pair.publicKeyBlob ?: throw IllegalArgumentException("无法从私钥读取公钥")
+        require(blob.size >= 8) { "SSH 公钥格式无效" }
+        val length = java.nio.ByteBuffer.wrap(blob, 0, 4).int
+        require(length in 1..64 && blob.size > length + 4) { "SSH 公钥格式无效" }
+        val type = blob.copyOfRange(4, length + 4).toString(Charsets.US_ASCII)
+        require(type in setOf("ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521")) {
+            "此 SSH 密钥类型暂不支持 Andri 隔离工作区"
+        }
+        return "$type ${android.util.Base64.encodeToString(blob, android.util.Base64.NO_WRAP)} andri-mobile"
+    }
+
+    private fun clearAccountLocalState() {
+        MarkdownFrameCache.clear()
+        InlinePageDocumentCache.clear()
+        disconnect()
+        WorkManager.getInstance(getApplication<Application>()).cancelAllWork()
+        settings.edit().clear().apply()
+        runCatching { SecureStore(getApplication(), "legacy").clear() }
+        conversationCache.clear()
+        getApplication<Application>().getSharedPreferences(VIDEO_PROGRESS_PREFERENCES, 0).edit().clear().apply()
+        getApplication<Application>().cacheDir.listFiles()?.forEach { runCatching { it.deleteRecursively() } }
+        runCatching { File(getApplication<Application>().filesDir, "video-downloads").deleteRecursively() }
+        getApplication<Application>().getSystemService(android.app.NotificationManager::class.java)?.cancelAll()
+        threads.clear()
+        messages.clear()
+        activeId = null
+        hasCachedSession = false
+        running.clear()
+        runningSince.clear()
+        sending.clear()
+        requests.clear()
+        queuedTasks.clear()
+        workspaceUiStates.clear()
+        workspaceTerminalStates.clear()
+        mediaDownloads.clear()
+        taskStatuses.clear()
+        pendingExecutionIds.clear()
+        privateKey = ""
+        passphrase = ""
+        selectedProfileId = ""
+        workspaceRoot = WORKSPACE_ROOT
+        activeWorkspaceRoot = WORKSPACE_ROOT
+        authProfiles = emptyList()
+        managedMembers = emptyList()
+    }
+
+    fun selectServerProfile(profileId: String) {
+        val profile = authProfiles.firstOrNull { it.id == profileId } ?: return
+        if (selectedProfileId == profile.id && host == profile.host && port == profile.port.toString()) return
+        if (connected || connecting) disconnect()
+        selectedProfileId = profile.id
+        host = profile.host
+        port = profile.port.toString()
+        username = profile.username
+        workspaceRoot = profile.workspaceRoot
+        activeWorkspaceRoot = profile.workspaceRoot
+        cwd = profile.workspaceRoot
+        settings.edit().putString("auth.profile.${authUser?.id}", profile.id)
+            .putString("host", host).putString("port", port).putString("username", username)
+            .putString("workspaceRoot", workspaceRoot).putString("cwd", cwd)
+            .putString("hostKeyFingerprint", profile.hostKeyFingerprint)
+            .putString("profileId", profile.id).putString("accountId", authUser?.id.orEmpty()).apply()
+        val secrets = secretsForProfile(profile.id)
+        privateKey = runCatching { secrets?.get("privateKey") }.getOrNull().orEmpty()
+        passphrase = runCatching { secrets?.get("passphrase") }.getOrNull().orEmpty()
+        error = ""
+    }
+
+    fun addServerProfile(name: String, host: String, port: String, username: String,
+        workspaceRoot: String, fingerprint: String) {
+        val user = authUser ?: return
+        if (authBusy) return
+        val parsedPort = port.toIntOrNull() ?: run { authError = "端口无效。"; return }
+        authBusy = true
+        authError = ""
+        viewModelScope.launch {
+            try {
+                val profile = authApi.addProfile(ServerProfile("", name.trim(), host.trim(), parsedPort,
+                    username.trim(), workspaceRoot.trim(), fingerprint.trim(), false))
+                authProfiles = authProfiles + profile
+                selectServerProfile(profile.id)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                authError = failure.message ?: "添加服务器失败。"
+            } finally { authBusy = false }
+        }
+    }
+
+    fun refreshManagedMembers() {
+        if (authUser?.isOwner != true || managedMembersBusy) return
+        managedMembersBusy = true
+        viewModelScope.launch {
+            try {
+                managedMembers = authApi.listMembers()
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                authError = failure.message ?: "读取朋友账号失败。"
+            } finally { managedMembersBusy = false }
+        }
+    }
+
+    internal fun createManagedMember(username: String, password: String, completed: (AuthUser?) -> Unit) {
+        if (authUser?.isOwner != true || authBusy) return
+        authBusy = true
+        viewModelScope.launch {
+            var created: AuthUser? = null
+            try {
+                created = authApi.createMember(username, password)
+                managedMembers = authApi.listMembers()
+                authError = ""
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                authError = failure.message ?: "创建朋友账号失败。"
+            } finally {
+                authBusy = false
+                completed(created)
+            }
+        }
+    }
+
+    internal fun setManagedMemberEnabled(member: ManagedMember, enabled: Boolean) {
+        if (authUser?.isOwner != true || authBusy) return
+        authBusy = true
+        viewModelScope.launch {
+            try {
+                if (enabled) authApi.enableMember(member.id) else authApi.disableMember(member.id)
+                managedMembers = authApi.listMembers()
+                authError = ""
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                authError = failure.message ?: "更新朋友账号失败。"
+            } finally { authBusy = false }
+        }
+    }
+
+    internal fun resetManagedMemberPassword(member: ManagedMember, password: String, completed: (Boolean) -> Unit) {
+        if (authUser?.isOwner != true || authBusy) return
+        authBusy = true
+        viewModelScope.launch {
+            var success = false
+            try {
+                authApi.resetMemberPassword(member.id, password)
+                success = true
+                authError = ""
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                authError = failure.message ?: "重置密码失败。"
+            } finally {
+                authBusy = false
+                completed(success)
+            }
+        }
+    }
+
+    fun logout() {
+        if (authBusy) return
+        authBusy = true
+        viewModelScope.launch {
+            try {
+                authApi.logout()
+            } finally {
+                clearAccountLocalState()
+                authUser = null
+                authProfiles = emptyList()
+                selectedProfileId = ""
+                host = ""
+                username = ""
+                port = "22"
+                authLoading = false
+                authError = ""
+                authBusy = false
+            }
+        }
+    }
+
     init {
+        ConnectionDiagnostics.initialize(application)
         observeVideoDownloads()
         settings.all.forEach { (key, value) ->
             if (key.startsWith("thread.") && key.endsWith(".lastTaskStatus") && value is String) {
@@ -1010,13 +1343,14 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 hasCachedSession = snapshot.threads.isNotEmpty() || snapshot.messages.isNotEmpty()
             }
         }
+        restoreAuthentication()
     }
     fun executionFor(id: String): ExecutionOptions = resolveThreadExecution(
         threadExecution[id], savedExecution(id), threads.firstOrNull { it.id == id }?.cwd,
         ExecutionOptions(cwd, defaultMode, defaultReasoningEffort)
     )
 
-    fun projectFor(id: String): String = projectNameForPath(executionFor(id).cwd)
+    fun projectFor(id: String): String = projectNameForPath(executionFor(id).cwd, workspaceRoot)
 
     fun isPinned(id: String): Boolean = pinnedThreadIds[id]
         ?: settings.getBoolean("thread.$id.pinned", false)
@@ -1179,12 +1513,46 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         privateKey = value
-        runCatching { secrets?.put("privateKey", value) }
+        runCatching { secretsForProfile()?.put("privateKey", value) }
             .onFailure { error = "密钥可用于本次连接，但保存失败：" + it.message }
         status = "SSH 私钥已导入"
     }
 
     fun connect(preserveUpdateState: Boolean = false, automatic: Boolean = false) {
+        if (authUser == null) {
+            error = "请先登录账号。"
+            return
+        }
+        if (selectedProfile == null) {
+            error = "当前账号没有可用的服务器配置。"
+            return
+        }
+        val memberProfile = authUser?.role == "member" && selectedProfile?.id == "andri-workspace"
+        if (memberProfile && privateKey.isBlank()) {
+            if (connectionJob?.isActive == true) return
+            connecting = true
+            status = "正在为你的独立工作区准备安全连接…"
+            error = ""
+            connectionJob = viewModelScope.launch {
+                try {
+                    val (generatedPrivateKey, _) = withContext(Dispatchers.IO) { generateMemberSshIdentity() }
+                    privateKey = generatedPrivateKey
+                    secretsForProfile(selectedProfileId)?.put("privateKey", generatedPrivateKey)
+                    // Continue into the normal connection path after persisting the
+                    // device-generated identity in this account's encrypted store.
+                    connectionJob = null
+                    connecting = false
+                    connect(preserveUpdateState, automatic)
+                } catch (failure: Exception) {
+                    if (failure is CancellationException) throw failure
+                    connectionJob = null
+                    connecting = false
+                    error = failure.message ?: "无法准备独立 SSH 身份，请重试。"
+                    status = "连接准备失败"
+                }
+            }
+            return
+        }
         if (connectionJob?.isActive == true) return
         resetActions()
         flushAllAgentDeltas()
@@ -1194,6 +1562,9 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val token = recovery.begin(connectionTime(), automatic) ?: return
+        ConnectionDiagnostics.event("connection_attempt", JSONObject()
+            .put("automatic", automatic).put("generation", token).put("foreground", inForeground)
+            .put("serviceActive", ConnectionKeepAliveService.isActive()), ConnectionDiagnostics.networkSnapshot(getApplication()))
         if (!automatic) reconnectJob?.cancel()
         connecting = true
         synchronizationJob?.cancel()
@@ -1212,11 +1583,15 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         settings.edit().putString("host", host.trim()).putString("port", port)
             .putString("username", username.trim()).putString("cwd", cwd)
             .putString("executionMode", defaultMode.name).apply()
-        runCatching { secrets?.put("passphrase", passphrase) }
+        runCatching { secretsForProfile()?.put("passphrase", passphrase) }
         status = "正在建立 SSH 安全连接…"
         lateinit var connection: SshCodexClient
         connectionStage = "connect-start"
+        val profile = selectedProfile ?: run { error = "服务器配置已失效，请重新登录。"; return }
         connection = SshCodexClient(host.trim(), validPort, username.trim(), privateKey, passphrase,
+            expectedHostKeyFingerprint = profile.hostKeyFingerprint,
+            workspaceRoot = profile.workspaceRoot,
+            forcePrivateCodexHome = authUser?.role == "member" && profile.id == "andri-workspace",
             onConnectionStage = { stage -> viewModelScope.launch {
                 if (client === connection && recovery.isCurrent(token) && connecting) {
                     connectionStage = stage
@@ -1234,11 +1609,25 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         connectionJob = viewModelScope.launch {
             try {
                 ConnectionKeepAliveService.hold(getApplication(), connection)
+                if (authUser?.role == "member" && profile.id == "andri-workspace") {
+                    status = "正在准备你的独立 Andri 工作区…"
+                    val publicKey = withContext(Dispatchers.IO) { publicKeyForPrivateKey(privateKey, passphrase) }
+                    val fingerprint = authApi.registerMemberSshKey(publicKey)
+                    val provisionDeadline = System.nanoTime() + 90_000_000_000L
+                    while (!authApi.isMemberSshKeyProvisioned(fingerprint)) {
+                        check(System.nanoTime() < provisionDeadline) { "工作区正在初始化，请稍后重试。" }
+                        delay(2_000L)
+                    }
+                }
                 awaitConnectionAttempt(abort = connection::close) { connection.connect() }
                 if (client !== connection || !recovery.isCurrent(token)) return@launch
                 connected = true
                 connecting = false
                 recovery.connected(token, connectionTime())
+                ConnectionDiagnostics.event("connection_established", JSONObject()
+                    .put("diagnosticId", connection.diagnosticId).put("generation", token)
+                    .put("foreground", inForeground).put("serviceActive", ConnectionKeepAliveService.isActive()),
+                    ConnectionDiagnostics.networkSnapshot(getApplication()))
                 reconnectOnForeground = true
                 settings.edit().putBoolean("autoReconnect", true).apply()
                 status = "已通过 SSH 连接到 ${host.trim()}"
@@ -1251,6 +1640,11 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 if (client === connection && recovery.isCurrent(token)) {
                     ConnectionKeepAliveService.clear(connection)
                     recovery.failed(token, connectionTime())
+                    ConnectionDiagnostics.event("connection_attempt_failed", JSONObject()
+                        .put("diagnosticId", connection.diagnosticId).put("generation", token)
+                        .put("stage", connectionStage).put("foreground", inForeground)
+                        .put("errorType", e::class.java.simpleName).put("reason", connectionErrorCategory(e))
+                        .put("nextDelayMs", recovery.delayMillis(connectionTime())), ConnectionDiagnostics.networkSnapshot(getApplication()))
                     client = null
                     connected = false
                     error = if (!connectionFailureNeedsAttention(automatic, e)) ""
@@ -1446,12 +1840,17 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun scheduleReconnect() {
+        if (authUser == null) return
         if ((!inForeground && !ConnectionKeepAliveService.isActive()) || !reconnectOnForeground || reconnectJob?.isActive == true) return
         reconnectJob = viewModelScope.launch {
             retryConnection(
                 shouldRetry = { (inForeground || ConnectionKeepAliveService.isActive()) && reconnectOnForeground && !connected },
                 delayMillis = { recovery.delayMillis(connectionTime()).coerceAtLeast(2_000) },
-                onWaiting = { wait -> status = "连接中断，${wait / 1000} 秒后自动重连" },
+                onWaiting = { wait ->
+                    ConnectionDiagnostics.event("reconnect_wait", JSONObject().put("delayMs", wait)
+                        .put("foreground", inForeground).put("serviceActive", ConnectionKeepAliveService.isActive()))
+                    status = "连接中断，${wait / 1000} 秒后自动重连"
+                },
                 attempt = {
                     if (connectionJob?.isActive != true) {
                         connect(preserveUpdateState = true, automatic = true)
@@ -1464,6 +1863,10 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     /** Called on the main thread by the service, including after process recreation. */
     fun maintainBackgroundConnection(networkChanged: Boolean = false) {
+        if (authUser == null) return
+        if (networkChanged || connected && client?.isAlive() != true) ConnectionDiagnostics.event("maintenance_recovery", JSONObject()
+            .put("networkChanged", networkChanged).put("connected", connected).put("foreground", inForeground)
+            .put("connectionJobActive", connectionJob?.isActive == true), ConnectionDiagnostics.networkSnapshot(getApplication()))
         if (!reconnectOnForeground) return
         if (networkChanged || connected && client?.isAlive() != true) {
             reconnectJob?.cancel()
@@ -1480,6 +1883,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun disconnect() {
+        ConnectionDiagnostics.event("user_disconnect", JSONObject().put("connected", connected).put("foreground", inForeground))
         runningConversationRecovery.remember(running.keys.toList())
         resetActions()
         flushAllAgentDeltas()
@@ -1510,11 +1914,9 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun upsert(thread: CodexThread) {
         if (threadReads.isArchived(thread.id)) return
-        val named = threadNames[thread.id]
         val index = threads.indexOfFirst { it.id == thread.id }
         val previous = threads.getOrNull(index)
-        val title = named?.takeIf { it.isNotBlank() }?.take(120) ?: thread.title
-        val incoming = thread.copy(title = title)
+        val incoming = thread.withKnownTitle(threadNames[thread.id])
         if (index < 0) threads.add(0, incoming) else threads[index] = incoming.copy(
             model = incoming.model.ifBlank { previous?.model.orEmpty() },
             cwd = incoming.cwd.ifBlank { previous?.cwd.orEmpty() },
@@ -1536,12 +1938,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         val history = parseMessages(thread)
         val merged = mergeHistory(history, old, latestPage = true,
             activeTurnId = if (applyActivity) row.turnId else running[row.id].orEmpty(), preferCurrent = !applyActivity)
-        val hasServerTitle = thread.text("name").isNotBlank() || thread.text("title").isNotBlank()
-        val firstPrompt = merged.firstOrNull { it.role == "user" && it.text.isNotBlank() }?.text.orEmpty()
-        val previewMatchesFirstPrompt = row.id == activeId && row.turnId.isBlank() && !hasServerTitle &&
-            firstPrompt.isNotBlank() && row.title == firstPrompt.replace(Regex("\\s+"), " ").trim().take(120)
-        val displayRow = if (previewMatchesFirstPrompt) row.copy(title = "新对话") else row
-        upsert(if (applyActivity) displayRow else displayRow.copy(running = row.id in running, turnId = running[row.id].orEmpty()))
+        upsert(if (applyActivity) row else row.copy(running = row.id in running, turnId = running[row.id].orEmpty()))
         val wasRunning = row.id in running
         val previousTurnId = running[row.id]
         if (applyActivity && row.running) {
@@ -1567,7 +1964,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             uploadChatDiagnostic("history_order_mismatch", row.id)
         }
         messages[row.id] = merged
-        if (applyActivity && activeId == row.id && displayRow.turnId.isBlank()) maybeGenerateThreadTitle(row.id)
+        if (applyActivity && activeId == row.id && !row.running) maybeGenerateThreadTitle(row.id)
         if (applyActivity) {
             runningConversationRecovery.hydrated(row.id, row.running)
             (history.lastOrNull { it.turnId.isNotBlank() }?.turnId
@@ -1579,32 +1976,40 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun maybeGenerateThreadTitle(id: String) {
-        if (threads.firstOrNull { it.id == id }?.title != "新对话" || !running[id].isNullOrBlank() ||
-            !titleGenerationStarted.add(id)) return
+        if (!needsGeneratedThreadTitle(threads.firstOrNull { it.id == id }, threadNames[id]) || id in running ||
+            threadReads.isArchived(id) || operationPending("修改对话名称", id)) return
         val firstPrompt = messages[id].orEmpty().firstOrNull { it.role == "user" && it.text.isNotBlank() }?.text.orEmpty()
         val titleClient = client
-        if (firstPrompt.isBlank() || titleClient == null) {
-            titleGenerationStarted.remove(id)
-            return
-        }
+        if (firstPrompt.isBlank() || titleClient == null) return
         val titleModel = threads.firstOrNull { it.id == id }?.model?.ifBlank { model } ?: model
         val titleOptions = threadExecution[id] ?: savedExecution(id) ?: currentExecution
-        recordChatDiagnostic("title_generation_started", id, "", JSONObject().put("model", titleModel))
         viewModelScope.launch {
-            runCatching {
-                val title = titleClient.generateThreadTitle(firstPrompt, titleModel, titleOptions)
-                if (client === titleClient && threadNames[id].isNullOrBlank() &&
-                    threads.firstOrNull { it.id == id }?.title == "新对话") {
+            try {
+                threadTitleGenerator.generate(id,
+                    canWrite = {
+                        client === titleClient && connected && !threadReads.isArchived(id) &&
+                            !operationPending("修改对话名称", id) &&
+                            needsGeneratedThreadTitle(threads.firstOrNull { it.id == id }, threadNames[id])
+                    },
+                    createTitle = {
+                        recordChatDiagnostic("title_generation_started", id, "", JSONObject().put("model", titleModel))
+                        titleClient.generateThreadTitle(firstPrompt, titleModel, titleOptions)
+                    }
+                ) { title ->
                     titleClient.renameThread(id, title)
-                    threadNames[id] = title
-                    threads.firstOrNull { it.id == id }?.let { upsert(it.copy(title = title)) }
-                    recordChatDiagnostic("title_generation_completed", id, "", JSONObject().put("title", title))
+                    requireCurrent(titleClient)
+                    if (!threadReads.isArchived(id) && !operationPending("修改对话名称", id) &&
+                        (threadNames[id].isNullOrBlank() || threadNames[id] == title)) {
+                        threadNames[id] = title
+                        threads.firstOrNull { it.id == id }?.let { upsert(it.withKnownTitle(title)) }
+                        recordChatDiagnostic("title_generation_completed", id, "", JSONObject().put("title", title))
+                    }
                 }
-            }.onFailure {
-                if (it !is CancellationException) {
-                    titleGenerationStarted.remove(id)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                if (client === titleClient) {
                     recordChatDiagnostic("title_generation_failed", id, "", JSONObject()
-                        .put("reason", it.message.orEmpty().take(160)))
+                        .put("reason", failure.message.orEmpty().take(160)))
                     uploadChatDiagnostic("title_generation_failed", id)
                 }
             }
@@ -1869,7 +2274,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             connection.renameThread(id, cleaned)
             requireCurrent(connection)
             threadNames[id] = cleaned
-            threads.firstOrNull { it.id == id }?.let { upsert(it.copy(title = cleaned)) }
+            threads.firstOrNull { it.id == id }?.let { upsert(it.withKnownTitle(cleaned)) }
         }
     }
 
@@ -1954,6 +2359,10 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     fun showWorkspaceError(message: String) {
         workspaceError = message
         projectFilesError = message
+    }
+
+    fun clearWorkspaceError() {
+        workspaceError = ""
     }
 
     fun createWorkspaceFolder(name: String, done: (String) -> Unit = {}) {
@@ -2254,10 +2663,28 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /** UI-only lookup. Reuse a verified file within this connection, without another SFTP read. */
+    internal fun cachedChatImage(path: String, baseDirectory: String): File? {
+        if (chatImageFileOwner !== client) {
+            chatImageFiles.clear()
+            chatImageFileOwner = client
+        }
+        val key = workspacePreviewTarget(path, baseDirectory)?.source ?: path
+        return chatImageFiles[key]?.takeIf { it.isFile && it.length() > 0L }
+    }
+
     suspend fun cacheWorkspaceImage(path: String, baseDirectory: String): String = withContext(Dispatchers.IO) {
         val connection = client ?: error("SSH 已断开，无法读取服务器图片")
         val folder = File(getApplication<Application>().cacheDir, "markdown-images").apply { mkdirs() }
         val file = connection.cacheWorkspaceImage(path, baseDirectory, folder)
+        withContext(Dispatchers.Main.immediate) {
+            if (client === connection) {
+                cachedChatImage(path, baseDirectory) // Discard any previous connection's entries.
+                val key = workspacePreviewTarget(path, baseDirectory)?.source ?: path
+                chatImageFiles[key] = file
+                while (chatImageFiles.size > 64) chatImageFiles.remove(chatImageFiles.keys.first())
+            }
+        }
         rememberMediaCache(path, baseDirectory, file)
         file.toURI().toString()
     }
@@ -2302,7 +2729,8 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     private fun replaceThreads(rows: List<CodexThread>, partial: Boolean = false, revisions: Map<String, Long>) {
         val previousUpdatedAt = threads.associate { it.id to it.updatedAt }
         val mergedRows = rows.filterNot { threadReads.isArchived(it.id) }.map { row ->
-            val incoming = row.copy(updatedAt = row.updatedAt.takeIf { it > 0L } ?: previousUpdatedAt[row.id] ?: 0L)
+            val incoming = row.withKnownTitle(threadNames[row.id])
+                .copy(updatedAt = row.updatedAt.takeIf { it > 0L } ?: previousUpdatedAt[row.id] ?: 0L)
             if (threadReads.accepts(row.id, revisions[row.id] ?: 0L)) incoming
             else incoming.copy(running = row.id in running, turnId = running[row.id].orEmpty())
         }
@@ -2326,7 +2754,8 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         }
         val localRows = localThreadIds.asSequence().map { id ->
             CodexThread(id, settings.getString("thread.$id.title", "新对话").orEmpty(),
-                settings.getString("thread.$id.model", "").orEmpty(), cwd = settings.getString("thread.$id.cwd", cwd).orEmpty())
+                settings.getString("thread.$id.model", "").orEmpty(), cwd = settings.getString("thread.$id.cwd", cwd).orEmpty(),
+                titleIsFallback = true).withKnownTitle(threadNames[id])
         }.toList()
         threads.clear()
         threads.addAll((mergedRows + retainedRows + localRows).distinctBy { it.id })
@@ -2334,6 +2763,9 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onForeground() {
         inForeground = true
+        ConnectionDiagnostics.event("app_foreground", JSONObject().put("connected", connected)
+            .put("connecting", connecting).put("serviceActive", ConnectionKeepAliveService.isActive()),
+            ConnectionDiagnostics.networkSnapshot(getApplication()))
         runningConversationRecovery.remember(settings.getStringSet("sync.runningAtLeaveThreadIds", emptySet()).orEmpty().toList())
         foregroundStartedAt = System.nanoTime()
         foregroundGeneration++
@@ -2356,6 +2788,10 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         }
         val connection = client
         if (connected && (connection == null || !connection.isAlive())) {
+            ConnectionDiagnostics.event("connection_lost", JSONObject()
+                .put("diagnosticId", connection?.diagnosticId.orEmpty()).put("wasConnected", true)
+                .put("foreground", true).put("serviceActive", ConnectionKeepAliveService.isActive())
+                .put("reason", "connection_not_alive"), ConnectionDiagnostics.networkSnapshot(getApplication()))
             synchronizationJob?.cancel()
             synchronizing = false
             connection?.let {
@@ -2407,6 +2843,9 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onBackground() {
         inForeground = false
+        ConnectionDiagnostics.event("app_background", JSONObject().put("connected", connected)
+            .put("connecting", connecting).put("serviceActive", ConnectionKeepAliveService.isActive()),
+            ConnectionDiagnostics.networkSnapshot(getApplication()))
         val runningAtLeave = running.keys.toSet()
         settings.edit().putStringSet("sync.runningAtLeaveThreadIds", runningAtLeave).apply()
         runningConversationRecovery.remember(runningAtLeave)
@@ -2418,12 +2857,36 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         // The process session and foreground service continue recovery after the UI stops.
     }
 
+    /** Drop the pre-update socket before Android replaces the running package. */
+    fun prepareForPackageReplacement() {
+        val previous = client ?: return
+        if (!connected) return
+        reconnectOnForeground = true
+        settings.edit().putBoolean("autoReconnect", true).apply()
+        reconnectJob?.cancel()
+        reconnectJob = null
+        recovery.reset()
+        synchronizationJob?.cancel()
+        synchronizationJob = null
+        synchronizing = false
+        client = null
+        connected = false
+        connecting = false
+        ConnectionKeepAliveService.release(getApplication(), previous)
+        previous.close()
+        status = "正在更新，返回后自动重连…"
+    }
+
     fun openHistory() {
         historyDialog = true
         refreshHistory()
     }
 
-    private fun runHistoryAction(action: suspend (SshCodexClient) -> Unit) {
+    private fun runHistoryAction(timeoutMillis: Long = 180_000, action: suspend (SshCodexClient) -> Unit) {
+        if (authUser == null || selectedProfile == null) {
+            historyError = "请先登录并选择服务器。"
+            return
+        }
         if (historyBusy) return
         val validPort = port.toIntOrNull()
         if (privateKey.isBlank() || validPort == null) {
@@ -2431,16 +2894,21 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         historyBusy = true
+        historyProgress = null
         historyError = ""
         historyMessage = "正在通过独立 SSH 读取版本，不需要连接 Codex…"
-        val connection = SshCodexClient(host.trim(), validPort, username.trim(), privateKey, passphrase) {}
+        val profile = selectedProfile ?: run { historyError = "服务器配置已失效，请重新登录。"; return }
+        val connection = SshCodexClient(host.trim(), validPort, username.trim(), privateKey, passphrase,
+            expectedHostKeyFingerprint = profile.hostKeyFingerprint,
+            workspaceRoot = profile.workspaceRoot) {}
         historyClient = connection
         historyJob = viewModelScope.launch {
             try {
                 awaitConnectionAttempt(abort = connection::close) { connection.connectSshOnly() }
-                kotlinx.coroutines.withTimeout(180_000) { action(connection) }
+                kotlinx.coroutines.withTimeout(timeoutMillis) { action(connection) }
             } catch (e: Exception) {
                 if (e is CancellationException && e !is TimeoutCancellationException) throw e
+                historyProgress = historyProgress?.copy(stage = "下载已暂停", bytesPerSecond = 0)
                 historyError = if (e is TimeoutCancellationException) "版本操作超时，请检查网络后重试" else e.message ?: "版本操作失败"
                 historyMessage = ""
             } finally {
@@ -2458,18 +2926,21 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         historyMessage = "共 " + historyReleases.size + " 个可下载版本"
     }
 
-    fun downloadHistory(info: UpdateInfo) = if (historyExportBusy) Unit else runHistoryAction { connection ->
-        historicalDownload?.file?.delete()
+    fun downloadHistory(info: UpdateInfo) = if (historyExportBusy) Unit else runHistoryAction(timeoutMillis = 30L * 60 * 1000) { connection ->
+        historicalDownload?.takeUnless { it.info.samePackage(info) }?.file?.delete()
         historicalDownload = null
         historyMessage = "正在下载 " + info.versionName + "…"
         historicalDownload = downloadHistoricalRelease(
             File(getApplication<Application>().cacheDir, "updates"), info,
             readHistory = { connection.readReleaseHistory() },
-            download = { release, file -> withContext(Dispatchers.IO) {
-                file.outputStream().use { connection.downloadUpdate(release, it) }
-            } },
+            download = { release, file ->
+                connection.downloadUpdate(release, file) { progress ->
+                    withContext(Dispatchers.Main.immediate) { historyProgress = progress }
+                }
+            },
             verify = { file, release -> verifyDownloadedUpdate(file, release, allowHistorical = true) }
         )
+        historyProgress = historyProgress?.copy(stage = "下载完成", bytesPerSecond = 0)
         historyMessage = info.versionName + " 下载完成，已验证包名、版本、大小、SHA-256 和签名"
     }
 
@@ -2491,6 +2962,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun dismissHistory() {
+        historyProgress = historyProgress?.copy(stage = "下载已暂停", bytesPerSecond = 0)
         historyJob?.cancel()
         historyJob = null
         historyClient?.let { connection -> viewModelScope.launch(Dispatchers.IO) { connection.close() } }
@@ -2528,6 +3000,12 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     private suspend fun readLiveUpdate(connection: SshCodexClient): UpdateInfo? {
         val info = connection.readUpdateInfo(UPDATE_MANIFEST)
         check(client === connection && connected) { "连接已变更，请重新检查更新" }
+        if (info == null) {
+            clearUpdateFile()
+            updateInfo = null
+            updateMessage = "当前服务器没有发布更新"
+            return null
+        }
         if (info.versionCode <= BuildConfig.VERSION_CODE) {
             clearUpdateFile()
             updateInfo = null
@@ -2558,7 +3036,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun failUpdate(prefix: String, error: Exception) {
-        clearUpdateFile()
+        downloadedUpdate = null
         updateInfo = null
         updateMessage = "无法确认最新更新，请重新检查"
         updateError = prefix + (error.message ?: "未知错误")
@@ -2587,20 +3065,28 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         if (!connected || updateBusy || updateChecking) return
         updateBusy = true
         updateError = ""
+        updateProgress = MediaTransferProgress("正在确认下载版本")
         updateJob = viewModelScope.launch {
             try {
                 downloadedUpdate = downloadCurrentUpdate(
                     File(getApplication<Application>().cacheDir, "updates"),
                     readLatest = { readLiveUpdate(connection) },
-                    download = { info, file -> withContext(Dispatchers.IO) {
-                        BufferedOutputStream(file.outputStream(), 128 * 1024).use { connection.downloadUpdate(info, it) }
-                    } },
+                    download = { info, file ->
+                        connection.downloadUpdate(info, file) { progress ->
+                            withContext(Dispatchers.Main.immediate) { updateProgress = progress }
+                        }
+                    },
                     verify = { file, info -> verifyDownloadedUpdate(file, info) }
                 )
+                updateProgress = updateProgress?.copy(stage = if (downloadedUpdate != null) "下载完成" else "版本已更新", bytesPerSecond = 0)
                 if (downloadedUpdate == null && updateInfo != null) updateMessage = "下载期间版本已更新，请下载最新版本 " + updateInfo!!.versionName
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                if (client === connection) failUpdate("更新下载失败：", e)
+                if (client === connection) {
+                    updateProgress = updateProgress?.copy(stage = "下载已暂停", bytesPerSecond = 0)
+                    failUpdate("更新下载失败：", e)
+                    if (e !is InvalidUpdateTransfer) updateMessage = "重新检查后可继续未完成的下载"
+                }
             } finally { if (client === connection) updateBusy = false }
         }
     }
@@ -2638,6 +3124,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun cancelUpdates(preserveState: Boolean = false) {
         updateJob?.cancel()
+        updateProgress = if (preserveState) updateProgress?.copy(stage = "下载已暂停", bytesPerSecond = 0) else null
         checkJob?.cancel()
         updateBusy = false
         updateChecking = false
@@ -3127,6 +3614,11 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun handleEvent(event: JSONObject) {
         if (event.has("localError")) {
+            ConnectionDiagnostics.event("connection_lost", JSONObject()
+                .put("diagnosticId", client?.diagnosticId.orEmpty()).put("wasConnected", connected)
+                .put("foreground", inForeground).put("serviceActive", ConnectionKeepAliveService.isActive())
+                .put("reason", connectionErrorCategory(IllegalStateException(event.text("localError")))),
+                ConnectionDiagnostics.networkSnapshot(getApplication()))
             runningConversationRecovery.remember(running.keys.toList())
             resetActions()
             flushAllAgentDeltas()
@@ -3306,7 +3798,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 val name = params.text("threadName")
                 if (name.isBlank()) return
                 threadNames[id] = name.take(120)
-                threads.firstOrNull { it.id == id }?.let { upsert(it.copy(title = name.take(120))) }
+                threads.firstOrNull { it.id == id }?.let { upsert(it.withKnownTitle(name)) }
             }
             "thread/settings/updated" -> params.optJSONObject("threadSettings")?.let { updated ->
                 val fallback = threadExecution[id] ?: savedExecution(id) ?: ExecutionOptions(cwd, defaultMode, defaultReasoningEffort)
@@ -3606,16 +4098,20 @@ internal fun mergeHistory(
         currentById[saved.id]?.let { live ->
             // History is authoritative after reconnect. Preserve a genuinely longer
             // live prefix; equal text must take the saved completed status.
-            when {
+            retainChatItemDetails(when {
                 preferCurrent -> live
                 live.text.startsWith(saved.text) && live.text != saved.text -> live
                 else -> saved
-            }
+            }, live)
         } ?: saved
     }
     val remaining = current.drop(if (firstOverlap < 0) 0 else firstOverlap)
         .filter { live -> live.id !in historyIds }
-    if (!latestPage) return restoreQuestionPositions(prefix + merged + remaining, current)
+    if (!latestPage) {
+        val knownTurns = merged.mapNotNullTo(HashSet()) { it.turnId.takeIf(String::isNotBlank) }
+        val (sameTurn, laterRows) = remaining.partition { it.turnId in knownTurns }
+        return restoreQuestionPositions(prefix + insertMissingChatRows(merged, sameTurn, current) + laterRows, current)
+    }
 
     // A latest-page response can omit older cached turns. Appending every
     // unmatched cached line after the page moves old messages to the bottom.
@@ -3635,15 +4131,7 @@ internal fun mergeHistory(
             else -> omittedOlderLines.add(line)
         }
     }
-    val lastIndexByTurn = merged.mapIndexedNotNull { index, line ->
-        line.turnId.takeIf { it.isNotBlank() }?.let { it to index }
-    }.toMap()
-    val orderedHistory = buildList(merged.size + remaining.size) {
-        merged.forEachIndexed { index, line ->
-            add(line)
-            if (lastIndexByTurn[line.turnId] == index) addAll(additionsByTurn[line.turnId].orEmpty())
-        }
-    }
+    val orderedHistory = insertMissingChatRows(merged, additionsByTurn.values.flatten(), current)
     return restoreQuestionPositions(prefix + omittedOlderLines + orderedHistory + liveTail, current)
 }
 

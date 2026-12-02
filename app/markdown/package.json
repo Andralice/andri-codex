@@ -1,0 +1,17 @@
+{
+  "dependencies": {
+    "dompurify": "3.3.1",
+    "esbuild": "0.25.12",
+    "highlight.js": "11.11.1",
+    "katex": "0.16.25",
+    "markdown-it": "14.1.0",
+    "markdown-it-deflist": "3.0.0",
+    "markdown-it-footnote": "4.0.0",
+    "markdown-it-mark": "4.0.0",
+    "markdown-it-sub": "2.0.0",
+    "markdown-it-sup": "2.0.0",
+    "markdown-it-task-lists": "2.1.1",
+    "mermaid": "11.12.1",
+    "playwright": "1.56.1"
+  }
+}

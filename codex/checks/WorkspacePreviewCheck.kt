@@ -142,14 +142,17 @@ class WorkspacePreviewCheck {
         } finally { file.delete(); folder.delete() }
     }
 
-    @Test fun remoteFileDownloadRejectsCleartextBeforeOpeningANetworkConnection() = runBlocking {
+    @Test fun cleartextFilesUseTheBrowserAndUnsupportedSchemesCannotDownload() = runBlocking {
+        // Cleartext links follow the existing browser route; they never enter file preview.
+        assertEquals(WorkspacePreviewKind.WEB,
+            workspacePreviewTarget("http://example.invalid/file.md", project)?.kind)
         val folder = File("codex/preview-download-checks").apply { mkdirs() }
         try {
             try {
-                downloadWorkspacePreviewUrl("http://example.invalid/file.md", folder)
-                fail("HTTP downloads must use the browser's existing HTTPS policy")
+                downloadWorkspacePreviewUrl("file:///etc/passwd", folder)
+                fail("Unsupported schemes must be rejected before opening a connection")
             } catch (expected: IllegalStateException) {
-                assertTrue(expected.message.orEmpty().contains("HTTPS"))
+                assertTrue(expected.message.orEmpty().contains("地址无效"))
             }
             assertTrue(folder.listFiles().orEmpty().isEmpty())
         } finally { folder.delete() }

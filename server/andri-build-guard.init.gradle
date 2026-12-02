@@ -1,0 +1,14 @@
+// Covers direct Gradle invocation and new worktrees whose wrapper is still old.
+// The file is installed only on this managed build host.
+def policyFile = new File(System.getProperty('user.home'), '.config/andri-build/config.json')
+if (policyFile.exists() && new File('/proc/self/cgroup').exists()) {
+    def policy = new groovy.json.JsonSlurper().parse(policyFile)
+    def directory = gradle.startParameter.projectDir ?: gradle.startParameter.currentDir
+    def lookup = new ProcessBuilder('git', '-C', directory.toString(), 'rev-parse', '--path-format=absolute', '--git-common-dir')
+        .redirectError(ProcessBuilder.Redirect.DISCARD).start()
+    def common = lookup.inputStream.getText('UTF-8').trim()
+    if (lookup.waitFor() == 0 && new File(common).canonicalPath == new File(policy.git_common_dir).canonicalPath &&
+        !new File('/proc/self/cgroup').text.contains('/andri-build.slice/')) {
+        throw new GradleException('Andri 构建必须进入独立资源组。请使用更新后的 ./gradlew，或 ~/.local/bin/andri-build <工作树绝对路径>/gradlew <任务参数>。')
+    }
+}

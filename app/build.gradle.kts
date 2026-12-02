@@ -1,3 +1,5 @@
+import java.net.URI
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -20,6 +22,28 @@ val releaseSigningValues = listOf(
 )
 val hasAnyReleaseSigningValue = releaseSigningValues.any { !it.isNullOrBlank() }
 val hasCompleteReleaseSigning = releaseSigningValues.all { !it.isNullOrBlank() }
+val authBaseUrl = providers.gradleProperty("ANDRI_AUTH_BASE_URL").orNull
+    ?: providers.environmentVariable("ANDRI_AUTH_BASE_URL").orNull
+    ?: "https://113.142.217.35:654"
+val escapedAuthBaseUrl = authBaseUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+val parsedAuthBaseUrl = runCatching { URI(authBaseUrl) }.getOrNull()
+val authBaseUrlIsValid = parsedAuthBaseUrl?.let {
+    it.scheme == "https" && !it.host.isNullOrBlank() && it.userInfo == null &&
+        it.query == null && it.fragment == null
+} == true
+if (authBaseUrl.isNotBlank() && !authBaseUrlIsValid) {
+    throw GradleException("ANDRI_AUTH_BASE_URL must be a valid HTTPS URL without credentials, query, or fragment.")
+}
+val verifyReleaseAuthEndpoint = tasks.register("verifyReleaseAuthEndpoint") {
+    doLast {
+        if (!authBaseUrlIsValid) {
+            throw GradleException("Set ANDRI_AUTH_BASE_URL to the production HTTPS login endpoint before building a release.")
+        }
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    dependsOn(verifyReleaseAuthEndpoint)
+}
 if (hasAnyReleaseSigningValue && !hasCompleteReleaseSigning) {
     throw GradleException("Release signing is partially configured. Set all ANDRI_RELEASE_* values or leave them all unset.")
 }
@@ -31,8 +55,9 @@ android {
         applicationId = "com.codexserver.mobile"
         minSdk = 26
         targetSdk = 34
-        versionCode = 108
-        versionName = "0.1.107"
+        versionCode = 123
+        versionName = "0.1.122"
+        buildConfigField("String", "AUTH_BASE_URL", "\"$escapedAuthBaseUrl\"")
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -50,6 +75,9 @@ android {
                 storePassword = requireNotNull(releaseStorePassword)
                 keyAlias = requireNotNull(releaseKeyAlias)
                 keyPassword = requireNotNull(releaseKeyPassword)
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
