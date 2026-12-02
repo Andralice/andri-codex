@@ -160,4 +160,185 @@ class QuestionTimelineCheck {
         assertEquals(2, restored.size)
     }
 
+    private fun request(connection: String = "connection", thread: String = "thread", turn: String = "turn",
+        item: String = "call", wireId: Any = "gateway-server:1"): JSONObject = JSONObject()
+        .put("id", wireId).put("method", "item/tool/requestUserInput")
+        .put("andriRequestNamespace", connection)
+        .put("params", JSONObject().put("threadId", thread).put("turnId", turn).put("itemId", item)
+            .put("questions", JSONArray().put(JSONObject().put("id", "style").put("question", "选择角色图形式？"))))
+
+    @Test fun reusedWireIdAfterReconnectCannotOverwriteThePreviousTurnsAnsweredQuestion() {
+        val oldStep = tool("old-call", "old")
+        val oldRequest = request("old-connection", turn = "old", item = "old-call")
+        val oldCard = anchorChatRequest(requestChatLine(oldRequest), listOf(oldStep))
+            .copy(status = "answered", answers = listOf("已保存的旧回答"))
+        val oldSummary = ChatLine("assistant", "上一轮的总结", "old-summary", "old")
+        val newUser = ChatLine("user", "不做场景图了，做角色图", "new-user", "new")
+        val newStep = tool("new-call", "new")
+        val current = listOf(oldStep, oldCard, oldSummary, newUser, newStep)
+        val newRequest = request("new-connection", turn = "new", item = "new-call")
+        val pending = anchorChatRequest(requestChatLine(newRequest), current, "new")
+        var updated = upsertChat(current, pending)
+        assertEquals(current + pending, updated)
+        assertNotEquals(oldCard.id, pending.id)
+        assertEquals(newStep.id, pending.afterId)
+        assertEquals("new", pending.turnId)
+        assertEquals(oldCard, updated[1])
+        assertFalse(requestMatchesChatLine(newRequest, oldCard))
+        assertTrue(requestMatchesChatLine(newRequest, pending))
+        val history = listOf(oldStep, oldSummary, newUser, newStep)
+        repeat(3) {
+            updated = mergeHistory(history, updated, latestPage = true, activeTurnId = "new")
+            assertEquals((current + pending).map { it.id }, updated.map { it.id })
+            assertEquals(oldCard.answers, updated[1].answers)
+        }
+        val answered = anchorChatRequest(requestChatLine(newRequest), updated)
+            .copy(status = "answered", answers = listOf("新回答"))
+        updated = upsertChat(updated, answered)
+        assertEquals(oldCard, updated[1])
+        assertEquals(answered, updated.last())
+        assertEquals("gateway-server:1", newRequest.get("id")) // Routing ID is unchanged.
+    }
+
+    @Test fun threadTurnAndItemDetermineTheDurableQuestionIdentity() {
+        val original = request()
+        val variants = listOf(request(thread = "another-thread"),
+            request(turn = "another-turn"), request(item = "another-item"),
+            request().put("method", "item/commandExecution/requestApproval"))
+        val ids = (listOf(original) + variants).map(::requestChatLineId)
+        assertEquals(ids.size, ids.toSet().size)
+        variants.forEach { assertFalse(sameChatRequest(original, it)) }
+    }
+
+    @Test fun reconnectReplaysTheSameQuestionInPlaceButOnlyTheNewRequestCanSubmit() {
+        val step = tool("call")
+        val original = request("old")
+        val replay = request("new", wireId = "gateway-server:9")
+        val oldCard = anchorChatRequest(requestChatLine(original), listOf(step))
+        val later = tool("later")
+        val current = listOf(step, oldCard, later)
+        val replayedCard = anchorChatRequest(requestChatLine(replay), current)
+        assertEquals(oldCard, replayedCard)
+        assertEquals(current, upsertChat(current, replayedCard))
+        assertFalse(sameChatRequest(original, replay))
+        assertTrue(requestMatchesChatLine(replay, oldCard))
+        assertEquals("gateway-server:9", replay.get("id"))
+    }
+
+    @Test fun unscopedAndApprovalRequestsCannotReuseAnotherConnectionsCard() {
+        val old = request("old", item = "")
+        val next = request("new", item = "")
+        assertNotEquals(requestChatLineId(old), requestChatLineId(next))
+        assertNotEquals(requestChatLineId(request(item = "", wireId = 1)),
+            requestChatLineId(request(item = "", wireId = "1")))
+        val approval = request("old").put("method", "item/commandExecution/requestApproval")
+        val laterApproval = request("new").put("method", "item/commandExecution/requestApproval")
+        assertNotEquals(requestChatLineId(approval), requestChatLineId(laterApproval))
+        approval.getJSONObject("params").put("approvalId", "approval")
+        laterApproval.getJSONObject("params").put("approvalId", "approval")
+        assertEquals(requestChatLineId(approval), requestChatLineId(laterApproval))
+        assertFalse(sameChatRequest(approval, laterApproval))
+    }
+
+    @Test fun lateCardFromPreviousConnectionCannotSubmitToReusedRoutingId() {
+        val stale = request("disconnected")
+        val active = request("active")
+        assertEquals(stale.get("id"), active.get("id"))
+        assertFalse(listOf(active).any { sameChatRequest(it, stale) })
+        assertTrue(listOf(active).any { sameChatRequest(it, JSONObject(active.toString())) })
+        assertFalse(requestMatchesChatLine(active, question("gateway-server:1")))
+    }
+
+    @Test fun missingTurnAndItemStillStaySeparateAcrossConnections() {
+        val old = request("old", turn = "", item = "")
+        val next = request("new", turn = "", item = "")
+        assertNotEquals(requestChatLineId(old), requestChatLineId(next))
+        val current = listOf(tool("old", "old"), question(turn = "old"), tool("new", "new"))
+        val card = anchorChatRequest(requestChatLine(next), current, "new")
+        assertEquals("new", card.turnId)
+        assertEquals("tool:new", card.afterId)
+        assertEquals(card, anchorChatRequest(requestChatLine(next), current + card))
+    }
+
+    @Test fun untaggedRequestsGetStableLocalIdentityWithoutTrustingTheWireId() {
+        val first = request(item = "").apply { remove("andriRequestNamespace") }
+        val second = JSONObject(first.toString())
+        val id = requestChatLineId(first)
+        assertEquals(id, requestChatLineId(first))
+        assertEquals(id, requestChatLineId(JSONObject(first.toString())))
+        assertNotEquals(id, requestChatLineId(second))
+    }
+
+    @Test fun explicitNewTurnAndItemNeverInheritAnOldCardsAnchor() {
+        val oldStep = tool("old", "old")
+        val oldCard = question("collision", "old").copy(afterId = oldStep.id)
+        val newStep = tool("new", "new")
+        val updated = anchorChatRequest(oldCard.copy(turnId = "new", afterId = newStep.id),
+            listOf(oldStep, oldCard, newStep), "new")
+        assertEquals("new", updated.turnId)
+        assertEquals(newStep.id, updated.afterId)
+        val withoutTurn = anchorChatRequest(oldCard.copy(turnId = "", afterId = newStep.id),
+            listOf(oldStep, oldCard, newStep))
+        assertEquals(updated, withoutTurn)
+        val withoutItem = anchorChatRequest(oldCard.copy(turnId = "", afterId = ""),
+            listOf(oldStep, oldCard, newStep), "new")
+        assertEquals(updated, withoutItem)
+        val invalidItem = anchorChatRequest(oldCard.copy(turnId = ""),
+            listOf(oldStep, oldCard, newStep), "new")
+        assertEquals(updated, invalidItem)
+    }
+
+    @Test fun incomingItemAnchorTakesPriorityOverCachedAnchorWithinTheSameTurn() {
+        val before = tool("before")
+        val actual = tool("actual")
+        val cached = question().copy(afterId = before.id)
+        val updated = anchorChatRequest(cached.copy(afterId = actual.id), listOf(before, cached, actual))
+        assertEquals(actual.id, updated.afterId)
+    }
+
+    @Test fun oldCachedCrossTurnCardReturnsToItsKnownTurnWithoutLosingItsAnswer() {
+        val oldStep = tool("old", "old")
+        val oldSummary = ChatLine("assistant", "上一轮总结", "summary", "old")
+        val newStep = tool("new", "new")
+        val misplaced = question("gateway-server:1", "new").copy(afterId = oldStep.id)
+        val current = listOf(oldStep, misplaced, oldSummary, newStep)
+        val restored = restoreQuestionPositions(current, current)
+        assertEquals(listOf(oldStep.id, oldSummary.id, newStep.id, misplaced.id), restored.map { it.id })
+        assertEquals(misplaced.copy(afterId = newStep.id), restored.last())
+        assertEquals(restored, restoreQuestionPositions(restored, current))
+    }
+
+    @Test fun replayAfterUpgradeReplacesOneLegacyPendingCardWithoutDuplicatingIt() {
+        val step = tool("call")
+        val later = tool("later")
+        val replay = request("new")
+        val pending = anchorChatRequest(requestChatLine(replay), listOf(step))
+        val legacy = pending.copy(id = "request:gateway-server:1")
+        val restored = upsertChatRequest(listOf(step, legacy, later), pending)
+        assertEquals(listOf(step, pending, later), restored)
+        assertEquals(restored, upsertChatRequest(restored, pending))
+    }
+
+    @Test fun replayAfterUpgradeAlsoRepairsTheMisplacedLegacyPendingCard() {
+        val oldStep = tool("old", "old")
+        val oldSummary = ChatLine("assistant", "上一轮总结", "summary", "old")
+        val newStep = tool("call")
+        val pending = anchorChatRequest(requestChatLine(request()), listOf(newStep))
+        val legacy = pending.copy(id = "request:gateway-server:1", afterId = oldStep.id)
+        val restored = upsertChatRequest(listOf(oldStep, legacy, oldSummary, newStep), pending)
+        assertEquals(listOf(oldStep, oldSummary, newStep, pending), restored)
+    }
+
+    @Test fun upgradeDoesNotGuessAnAmbiguousCardOrDeleteStoredAnswers() {
+        val step = tool("call")
+        val pending = anchorChatRequest(requestChatLine(request()), listOf(step))
+        val legacy = pending.copy(id = "request:gateway-server:1")
+        val cases = listOf(listOf(legacy.copy(status = "answered", answers = listOf("保存的回答"))),
+            listOf(legacy.copy(turnId = "")), listOf(legacy.copy(afterId = "missing")),
+            listOf(legacy, legacy.copy(id = "request:gateway-server:2")))
+        cases.forEach { cards ->
+            val current = listOf(step) + cards
+            assertEquals(current + pending, upsertChatRequest(current, pending))
+        }
+    }
 }

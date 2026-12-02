@@ -4332,9 +4332,9 @@ private const val MAX_LINKED_IMAGE_CACHE_BYTES = 100L * 1024 * 1024
 private fun TimelineOutput(line: ChatLine, vm: MobileViewModel, onOpenLink: (String) -> Unit, firstNumber: Int = 1) {
     when {
         isInlineUserInputRequest(line) -> TimelineRequestOptionsCard(vm, line,
-            vm.requests.firstOrNull { "request:" + it.opt("id") == line.id })
+            vm.requests.firstOrNull { requestMatchesChatLine(it, line) })
         line.role == "request" -> {
-            val pending = vm.requests.firstOrNull { "request:" + it.opt("id") == line.id }
+            val pending = vm.requests.firstOrNull { requestMatchesChatLine(it, line) }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(line.stage.ifBlank { "审批请求" }, fontSize = 13.sp, color = ChatPalette.secondary)
                 if (line.text.isNotBlank()) Text(line.text, fontSize = 12.sp, maxLines = 2,

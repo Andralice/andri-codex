@@ -3722,11 +3722,11 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
                 "item/permissions/requestApproval", "item/tool/requestUserInput",
                 "execCommandApproval", "applyPatchApproval" -> {
-                    if (requests.none { it.get("id").toString() == event.get("id").toString() }) requests += event
+                    if (requests.none { sameChatRequest(it, event) }) requests += event
                     if (id.isNotBlank()) {
                         val requestLine = requestChatLine(event)
                         val fallbackTurnId = running[id].orEmpty().ifBlank { threads.firstOrNull { it.id == id }?.turnId.orEmpty() }
-                        messages[id] = upsertChat(messages[id].orEmpty(),
+                        messages[id] = upsertChatRequest(messages[id].orEmpty(),
                             anchorChatRequest(requestLine, messages[id].orEmpty(), fallbackTurnId))
                     }
                 }
@@ -3965,7 +3965,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     fun respond(request: JSONObject, approved: Boolean, answers: Map<String, String> = emptyMap()) {
         val requestId = request.get("id").toString()
-        if (requestId in respondingRequests || requests.none { it.get("id").toString() == requestId }) return
+        if (requestId in respondingRequests || requests.none { sameChatRequest(it, request) }) return
         val connection = client ?: return
         respondingRequests += requestId
         requestErrors.remove(requestId)
@@ -3998,7 +3998,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                         } else emptyList(),
                         status = if (method == "item/tool/requestUserInput") "answered" else if (approved) "approved" else "declined"))
                 }
-                requests.removeAll { it.get("id").toString() == request.get("id").toString() }
+                requests.removeAll { sameChatRequest(it, request) }
                 requestAnswers.remove(requestId)
                 requestErrors.remove(requestId)
                 if (visibleRequestId == requestId) visibleRequestId = null

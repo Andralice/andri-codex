@@ -312,6 +312,7 @@ class SshCodexClient(
     private val ephemeralThreadIds = ConcurrentHashMap.newKeySet<String>()
     private val ephemeralTextRuns = ConcurrentHashMap<String, EphemeralTextRun>()
     private val closed = AtomicBoolean(false)
+    private val requestNamespace = java.util.UUID.randomUUID().toString()
     internal val diagnosticId = Integer.toHexString(System.identityHashCode(this))
     private val connectionTimings = mutableListOf<JSONObject>()
     private val connectionTimingsLock = Any()
@@ -475,7 +476,10 @@ class SshCodexClient(
                         if (message.has("error")) waiter.completeExceptionally(IllegalStateException(
                             message.optJSONObject("error")?.text("message").orEmpty().ifBlank { "服务器请求失败" }
                         )) else waiter.complete(message.optJSONObject("result") ?: JSONObject())
-                    } else serverMessageHandler(message)
+                    } else {
+                        if (message.has("id")) message.put("andriRequestNamespace", requestNamespace)
+                        serverMessageHandler(message)
+                    }
                 }
                 override fun onClose(code: Int, reason: String, remote: Boolean) {
                     val details = synchronized(stderr) { stderr.toString().trim().takeLast(800) }

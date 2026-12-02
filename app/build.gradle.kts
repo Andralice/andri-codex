@@ -55,8 +55,8 @@ android {
         applicationId = "com.codexserver.mobile"
         minSdk = 26
         targetSdk = 34
-        versionCode = 123
-        versionName = "0.1.122"
+        versionCode = 124
+        versionName = "0.1.123"
         buildConfigField("String", "AUTH_BASE_URL", "\"$escapedAuthBaseUrl\"")
     }
     compileOptions {

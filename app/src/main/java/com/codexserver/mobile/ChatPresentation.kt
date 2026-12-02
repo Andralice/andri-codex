@@ -2,6 +2,7 @@ package com.codexserver.mobile
 
 import java.text.BreakIterator
 import java.util.Locale
+import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -91,13 +92,18 @@ internal suspend fun <T> submitServerRequest(
 
 /** Save the position when a request arrives, before a history refresh can omit it. */
 internal fun anchorChatRequest(line: ChatLine, current: List<ChatLine>, fallbackTurnId: String = ""): ChatLine {
-    val previous = current.firstOrNull { it.id == line.id }
-    val anchorId = previous?.afterId?.takeIf(String::isNotBlank) ?: line.afterId
-    val anchor = current.firstOrNull { it.id == anchorId && anchorId.isNotBlank() }
-    val turnId = line.turnId.ifBlank { previous?.turnId.orEmpty() }
-        .ifBlank { anchor?.turnId.orEmpty() }.ifBlank { fallbackTurnId }
-    return line.copy(turnId = turnId, afterId = anchorId.ifBlank {
-        current.lastOrNull { it.id != line.id && it.turnId == turnId && turnId.isNotBlank() }?.id.orEmpty()
+    val explicitAnchor = current.firstOrNull { it.id == line.afterId && line.afterId.isNotBlank() }
+    val turnId = line.turnId.ifBlank { fallbackTurnId }.ifBlank { explicitAnchor?.turnId.orEmpty() }
+    val previous = current.firstOrNull { it.id == line.id &&
+        (turnId.isBlank() || it.turnId.isBlank() || it.turnId == turnId) }
+    val resolvedTurnId = turnId.ifBlank { previous?.turnId.orEmpty() }
+    val anchorId = sequenceOf(line.afterId, previous?.afterId.orEmpty()).firstOrNull { candidate ->
+        candidate.isNotBlank() && candidate != line.id && current.none {
+            it.id == candidate && it.turnId.isNotBlank() && resolvedTurnId.isNotBlank() && it.turnId != resolvedTurnId
+        }
+    }.orEmpty()
+    return line.copy(turnId = resolvedTurnId, afterId = anchorId.ifBlank {
+        current.lastOrNull { it.id != line.id && it.turnId == resolvedTurnId && resolvedTurnId.isNotBlank() }?.id.orEmpty()
     })
 }
 
@@ -118,8 +124,18 @@ internal fun restoreQuestionPositions(merged: List<ChatLine>, previous: List<Cha
     val placed = mutableMapOf<String, MutableList<ChatLine>>()
     val moved = mutableSetOf<String>()
     questions.forEach { question ->
-        val anchorId = question.afterId.ifBlank { previousAnchors[question.id].orEmpty() }
-        val anchor = byId[anchorId]
+        var anchorId = question.afterId.ifBlank { previousAnchors[question.id].orEmpty() }
+        var anchor = byId[anchorId]
+        // Older clients could replace a previous turn's card in-place when wire
+        // IDs were reused. Repair only when both turns are known; never guess a
+        // missing turn or reconstruct an answer that is no longer in the cache.
+        if (question.turnId.isNotBlank() && anchor != null && anchor.turnId.isNotBlank() &&
+            anchor.turnId != question.turnId) {
+            merged.lastOrNull { it.turnId == question.turnId && it.role != "request" && it.id.isNotBlank() }?.let {
+                anchor = it
+                anchorId = it.id
+            }
+        }
         if (anchor != null && anchor.id != question.id && anchor.turnId.isNotBlank() &&
             (question.turnId.isBlank() || question.turnId == anchor.turnId)) {
             placed.getOrPut(anchorId) { mutableListOf() }.add(question.copy(
@@ -300,6 +316,52 @@ internal fun assistantReplyCanCopy(line: ChatLine, activeTurnId: String?, thread
 internal fun reasoningSummaryActive(line: ChatLine, activeTurnId: String?): Boolean =
     line.isReasoningSummary && line.turnId.isNotBlank() && line.turnId == activeTurnId
 
+private fun chatRequestNamespace(request: JSONObject): String =
+    request.text("andriRequestNamespace").ifBlank {
+        UUID.randomUUID().toString().also { request.put("andriRequestNamespace", it) }
+    }
+
+/** A tool question belongs to a thread/turn/item, not to a reusable wire ID.
+ * Replaying that question after reconnect must reuse its card. Requests without
+ * a durable item identity stay isolated by connection instead. */
+internal fun requestChatLineId(request: JSONObject): String {
+    val params = request.optJSONObject("params") ?: JSONObject()
+    val durableItem = params.text("threadId").isNotBlank() && params.text("itemId").isNotBlank() &&
+        (request.text("method") == "item/tool/requestUserInput" || params.text("approvalId").isNotBlank())
+    val identity = JSONArray().put(if (durableItem) "item" else chatRequestNamespace(request))
+        .put(params.text("threadId")).put(params.text("turnId")).put(params.text("itemId"))
+        .put(request.text("method")).put(params.text("approvalId"))
+    if (!durableItem) identity.put(request.opt("id"))
+    return "request:v2:" + UUID.nameUUIDFromBytes(identity.toString().toByteArray(Charsets.UTF_8))
+}
+
+internal fun requestMatchesChatLine(request: JSONObject, line: ChatLine): Boolean =
+    line.role == "request" && requestChatLineId(request) == line.id
+
+internal fun sameChatRequest(first: JSONObject, second: JSONObject): Boolean =
+    chatRequestNamespace(first) == chatRequestNamespace(second) &&
+        first.opt("id") == second.opt("id") && requestChatLineId(first) == requestChatLineId(second)
+
+/** Upgrade one unambiguous legacy pending card when its live request is replayed.
+ * Answered cards and cards without a verifiable turn/item must remain untouched. */
+internal fun upsertChatRequest(current: List<ChatLine>, line: ChatLine): List<ChatLine> {
+    if (!isInlineUserInputRequest(line) || line.turnId.isBlank() || line.afterId.isBlank()) return upsertChat(current, line)
+    val anchor = current.firstOrNull { it.id == line.afterId && it.turnId == line.turnId }
+        ?: return upsertChat(current, line)
+    val legacy = current.filter { old ->
+        isInlineUserInputRequest(old) && old.id.startsWith("request:") && !old.id.startsWith("request:v2:") &&
+            old.status == "pending" && old.answers.isEmpty() && old.turnId == line.turnId &&
+            old.text == line.text && old.questions == line.questions &&
+            (old.afterId == anchor.id || current.any {
+                it.id == old.afterId && it.turnId.isNotBlank() && it.turnId != line.turnId
+            })
+    }.singleOrNull() ?: return upsertChat(current, line)
+    val migrated = current.filterNot { it.id == legacy.id }.map {
+        if (it.afterId == legacy.id) it.copy(afterId = line.id) else it
+    }
+    return restoreQuestionPositions(upsertChat(migrated, line), migrated)
+}
+
 internal fun requestChatLine(request: JSONObject): ChatLine {
     val params = request.optJSONObject("params") ?: JSONObject()
     val input = request.text("method") == "item/tool/requestUserInput"
@@ -314,7 +376,7 @@ internal fun requestChatLine(request: JSONObject): ChatLine {
             (0 until options.length()).mapNotNull { options.optJSONObject(it)?.text("description") },
             question.optBoolean("isSecret"))
     } else emptyList()
-    return ChatLine("request", text, "request:" + request.opt("id"), params.text("turnId"),
+    return ChatLine("request", text, requestChatLineId(request), params.text("turnId"),
         afterId = params.text("itemId").takeIf(String::isNotBlank)?.let { "tool:$it" }.orEmpty(),
         stage = if (input) "等待你的回答" else "请求执行审批", status = "pending", questions = parsedQuestions)
 }
