@@ -154,7 +154,7 @@ private class ChatBulletSpan(private val first: Int, private val rest: Int, priv
         top: Int, baseline: Int, bottom: Int, text: CharSequence, start: Int, end: Int, firstLine: Boolean, layout: android.text.Layout) {
         val spans = text as? android.text.Spanned ?: return
         if (!firstLine || start != spans.getSpanStart(this)) return
-        val bulletPaint = android.graphics.Paint(paint).apply { color = 0xFF8B8272.toInt(); style = android.graphics.Paint.Style.FILL }
+        val bulletPaint = android.graphics.Paint(paint).apply { color = 0xFF808080.toInt(); style = android.graphics.Paint.Style.FILL }
         val centerY = baseline + (paint.fontMetrics.ascent + paint.fontMetrics.descent) / 2f
         canvas.drawCircle(x + dir * 4f * density, centerY, 1.6f * density, bulletPaint)
     }

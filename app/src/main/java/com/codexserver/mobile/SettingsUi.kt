@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.CompositionLocalProvider
@@ -114,7 +115,7 @@ internal fun SettingsFrame(onDismiss: () -> Unit, title: String, content: @Compo
         // The scroll source and header effect are siblings, so recording the
         // content never recursively draws the effect that consumes it.
         Column(Modifier.fillMaxSize().frostedSource(headerHazeState).verticalScroll(scroll)
-            .padding(start = 16.dp, end = 16.dp, top = 68.dp, bottom = 24.dp),
+            .padding(start = 12.dp, end = 12.dp, top = 68.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp), content = content)
         Box(Modifier.fillMaxWidth().height(SettingsHeaderHeight + SettingsHeaderFadeHeight)) {
             Box(Modifier.matchParentSize()
@@ -156,11 +157,12 @@ internal fun SettingsFrame(onDismiss: () -> Unit, title: String, content: @Compo
                 }) {
                 FrostedBackdrop(headerHazeState, background, Modifier.matchParentSize())
             }
-            Box(Modifier.fillMaxWidth().height(SettingsHeaderHeight).padding(horizontal = 12.dp, vertical = 7.dp)) {
+            Box(Modifier.fillMaxWidth().height(SettingsHeaderHeight).padding(horizontal = 10.dp, vertical = 3.dp)) {
                 Text(title, Modifier.align(Alignment.Center).padding(horizontal = 48.dp).onSizeChanged { titleHeightPx = it.height },
-                    fontFamily = rememberChatTitleFamily(), fontSize = 19.sp, fontWeight = FontWeight.Normal,
+                    fontFamily = rememberChatBodyFamily(), fontSize = 19.sp, fontWeight = FontWeight.Normal,
                     color = colors.onBackground, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                IconButton(onClick = onDismiss, Modifier.align(Alignment.CenterStart).size(44.dp)
+                IconButton(onClick = onDismiss, Modifier.align(Alignment.CenterStart).size(50.dp)
+                    .background(colors.surface.copy(alpha = .75f), CircleShape)
                     .chatPressFeedback().semantics { contentDescription = "返回" }) {
                     LineIcon("back", Modifier.size(20.dp), colors.onSurfaceVariant)
                 }
@@ -171,10 +173,15 @@ internal fun SettingsFrame(onDismiss: () -> Unit, title: String, content: @Compo
 
 @Composable
 internal fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
-    Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp, shadowElevation = 0.dp,
-        border = androidx.compose.foundation.BorderStroke(.5.dp, MaterialTheme.colorScheme.outlineVariant)) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+    SettingsCard(PaddingValues(16.dp), 12.dp, content)
+}
+
+@Composable
+internal fun SettingsCard(contentPadding: PaddingValues,
+    spacing: androidx.compose.ui.unit.Dp, content: @Composable ColumnScope.() -> Unit) {
+    Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp, shadowElevation = 0.dp) {
+        Column(Modifier.padding(contentPadding), verticalArrangement = Arrangement.spacedBy(spacing), content = content)
     }
 }
 

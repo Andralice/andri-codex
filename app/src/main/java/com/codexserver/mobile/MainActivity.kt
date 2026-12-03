@@ -174,14 +174,14 @@ import io.noties.markwon.ext.tasklist.TaskListPlugin
 import kotlin.math.roundToInt
 
 internal object ChatPalette {
-    val page = Color(0xFFFFFFFF)
-    val control = Color(0xFFFCFAF6)
-    val userBubble = Color(0xFFF2EEE7)
-    val code = Color(0xFFF7F4EE)
-    val text = Color(0xFF302B25)
-    val muted = Color(0xFF8A847B)
-    val secondary = Color(0xFF70685F)
-    val rule = Color(0xFFE2DACA)
+    val page = Color(0xFFF2F2F2)
+    val control = Color(0xFFFFFFFF)
+    val userBubble = Color(0xFFF1F1F1)
+    val code = Color(0xFFF4F4F4)
+    val text = Color(0xFF202020)
+    val muted = Color(0xFF999999)
+    val secondary = Color(0xFF666666)
+    val rule = Color(0xFFDEDEDE)
     val failure = Color(0xFFB0543F)
 }
 
@@ -208,20 +208,23 @@ private fun processCollapseTransition(reducedMotion: Boolean): ExitTransition =
     else shrinkVertically(animationSpec = tween(260, easing = ChatMotionEasing)) + fadeOut(tween(180, easing = ChatMotionEasing))
 
 private val LightColors = lightColorScheme(
-    primary = Color(0xFF896B4D), onPrimary = Color.White,
-    secondary = Color(0xFF668064), onSecondary = Color.White,
-    tertiary = Color(0xFFA8735D), onTertiary = Color.White,
-    background = Color.White, onBackground = Color(0xFF302B25),
-    surface = Color(0xFFFCFAF6), onSurface = Color(0xFF302B25),
-    surfaceVariant = Color(0xFFF7F4EE), onSurfaceVariant = Color(0xFF70685F),
-    primaryContainer = Color(0xFFEAD8C4), onPrimaryContainer = Color(0xFF55432E),
-    secondaryContainer = Color(0xFFE9EFE5), onSecondaryContainer = Color(0xFF3D5A3C),
+    primary = Color(0xFF606060), onPrimary = Color.White,
+    secondary = Color(0xFF666666), onSecondary = Color.White,
+    tertiary = Color(0xFF707070), onTertiary = Color.White,
+    background = Color(0xFFF2F2F2), onBackground = Color(0xFF202020),
+    surface = Color.White, onSurface = Color(0xFF202020),
+    surfaceVariant = Color(0xFFF4F4F4), onSurfaceVariant = Color(0xFF666666),
+    primaryContainer = Color(0xFFE8E8E8), onPrimaryContainer = Color(0xFF383838),
+    secondaryContainer = Color(0xFFEFEFEF), onSecondaryContainer = Color(0xFF444444),
+    tertiaryContainer = Color(0xFFEFEFEF), onTertiaryContainer = Color(0xFF444444),
+    inverseSurface = Color(0xFF303030), inverseOnSurface = Color(0xFFFAFAFA),
+    inversePrimary = Color(0xFFD0D0D0),
     error = Color(0xFFAE5A45), onError = Color.White,
-    surfaceDim = Color(0xFFECE8DF), surfaceBright = Color(0xFFFCFAF6),
-    surfaceContainerLowest = Color(0xFFFCFAF6), surfaceContainerLow = Color(0xFFFAF8F3),
-    surfaceContainer = Color(0xFFF8F6F0), surfaceContainerHigh = Color(0xFFF5F2EB),
-    surfaceContainerHighest = Color(0xFFF0ECE3), surfaceTint = Color.Transparent,
-    outline = Color(0xFFE2DACA), outlineVariant = Color(0xFFE9E4D9)
+    surfaceDim = Color(0xFFE8E8E8), surfaceBright = Color.White,
+    surfaceContainerLowest = Color.White, surfaceContainerLow = Color.White,
+    surfaceContainer = Color(0xFFF7F7F7), surfaceContainerHigh = Color(0xFFF2F2F2),
+    surfaceContainerHighest = Color(0xFFEDEDED), surfaceTint = Color.Transparent,
+    outline = Color(0xFFDEDEDE), outlineVariant = Color(0xFFE8E8E8)
 )
 
 class MainActivity : ComponentActivity() {
@@ -1564,16 +1567,16 @@ private fun ReasoningEffortSlider(value: String, options: List<String>, model: S
                         scaleX = thumbScale; scaleY = thumbScale
                     }
                         .shadow(2.dp, CircleShape).background(colors.surface, CircleShape)
-                        .border(1.dp, Color(0xFFF0EEEB), CircleShape))
+                        .border(1.dp, Color(0xFFEEEEEE), CircleShape))
                 },
                 track = {
                     Canvas(Modifier.fillMaxWidth().height(30.dp).graphicsLayer { alpha = if (adjustable) 1f else .45f }) {
                         val centerY = size.height / 2f
-                        drawLine(Color(0xFFF0E8E1), Offset(0f, centerY), Offset(size.width, centerY), size.height, StrokeCap.Round)
-                        drawLine(Color(0xFFB88365),
+                        drawLine(Color(0xFFE8E8E8), Offset(0f, centerY), Offset(size.width, centerY), size.height, StrokeCap.Round)
+                        drawLine(Color(0xFF777777),
                             Offset(0f, centerY), Offset(size.width * visualPosition / lastStep, centerY), size.height, StrokeCap.Round)
                         choices.indices.forEach { tick ->
-                            drawCircle(if (tick <= visualPosition) Color(0xFFE4C8B6) else Color(0xFFC3B3A7), 2.5.dp.toPx(),
+                            drawCircle(if (tick <= visualPosition) Color(0xFFAAAAAA) else Color(0xFFB8B8B8), 2.5.dp.toPx(),
                                 Offset(size.width * tick / lastStep, centerY))
                         }
                     }
@@ -4981,11 +4984,11 @@ private fun RequestDialog(vm: MobileViewModel, request: JSONObject) {
                         if (command.lines().size > 6 || command.length > 240) TextButton({ fullCommand = !fullCommand }) {
                             Text(if (fullCommand) "收起命令" else "展开完整命令")
                         }
-                        Surface(color = Color(0xFF2A2620), shape = RoundedCornerShape(10.dp),
+                        Surface(color = Color(0xFF282828), shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.fillMaxWidth()) {
                             SelectionContainer {
                                 Text(command, Modifier.padding(horizontal = 12.dp, vertical = 10.dp).fillMaxWidth(),
-                                    fontSize = 12.sp, lineHeight = 19.sp, color = Color(0xFFC9C2B2),
+                                    fontSize = 12.sp, lineHeight = 19.sp, color = Color(0xFFC6C6C6),
                                     fontFamily = FontFamily.Monospace, maxLines = if (fullCommand) Int.MAX_VALUE else 6, overflow = TextOverflow.Ellipsis)
                             }
                         }

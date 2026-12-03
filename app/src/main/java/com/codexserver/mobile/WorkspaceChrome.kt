@@ -172,9 +172,8 @@ internal fun WorkspaceStartPage(onOpenTab: (Int) -> Unit, onOpenAddress: (String
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 row.forEach { (kind, title) ->
                     Surface(onClick = { onOpenTab(kind) }, modifier = Modifier.weight(1f).padding(vertical = 5.dp).chatPressFeedback(),
-                        shape = RoundedCornerShape(20.dp), color = colors.surfaceVariant.copy(alpha = .45f),
-                        tonalElevation = 0.dp, shadowElevation = 0.dp,
-                        border = BorderStroke(.5.dp, colors.outlineVariant.copy(alpha = .65f))) {
+                        shape = RoundedCornerShape(24.dp), color = colors.surface,
+                        tonalElevation = 0.dp, shadowElevation = 0.dp) {
                         Column(Modifier.fillMaxWidth().heightIn(min = 88.dp).padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(14.dp)) {
                             LineIcon(workspaceTabIcon(kind), Modifier.size(19.dp), colors.onSurfaceVariant)

@@ -97,11 +97,11 @@ internal fun ProgressNarration(content: @Composable () -> Unit) {
             val x = 5.dp.toPx()
             drawLine(ChatPalette.rule.copy(alpha = .65f), Offset(x, 11.dp.toPx()),
                 Offset(x, size.height), strokeWidth = .65.dp.toPx())
-            drawCircle(androidx.compose.ui.graphics.Color(0xFFE9EFE5), radius = 4.5.dp.toPx(), center = Offset(x, 5.dp.toPx()))
+            drawCircle(ChatPalette.userBubble, radius = 4.5.dp.toPx(), center = Offset(x, 5.dp.toPx()))
         }
         Column(Modifier.fillMaxWidth().padding(start = 24.dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text("进度说明", fontSize = 11.5.sp, lineHeight = 17.sp,
-                fontWeight = FontWeight.Medium, color = androidx.compose.ui.graphics.Color(0xFF668064))
+                fontWeight = FontWeight.Medium, color = ChatPalette.secondary)
             CompositionLocalProvider(LocalProgressNarration provides true) { content() }
         }
     }
@@ -126,7 +126,7 @@ private fun ToolStepRow(item: ChatLine, number: Int, expanded: Boolean, toggle: 
                 }
             } else Canvas(Modifier.size(8.dp)) { drawCircle(if (failed) ChatPalette.failure else ChatPalette.rule) }
             Text(number.toString().padStart(2, '0'), fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp, color = if (failed) ChatPalette.failure else androidx.compose.ui.graphics.Color(0xFF668064))
+                fontSize = 11.sp, color = if (failed) ChatPalette.failure else ChatPalette.secondary)
             Text(label, Modifier.weight(1f), fontFamily = FontFamily.SansSerif,
                 fontWeight = FontWeight.Medium, fontSize = 13.sp, lineHeight = 18.sp,
                 color = if (failed) ChatPalette.failure else ChatPalette.secondary,

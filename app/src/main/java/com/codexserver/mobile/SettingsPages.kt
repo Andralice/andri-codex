@@ -100,17 +100,18 @@ private fun SettingsMenu(vm: MobileViewModel, open: (String) -> Unit) {
         (name == "模型网络路线" && vm.authUser?.isOwner != true) ||
             (name == "服务器与 SSH" && vm.authUser?.role == "member")
     }
-    SettingsCard {
-        entries.forEachIndexed { index, (name, description) ->
-            Row(Modifier.fillMaxWidth().clickable { open(name) }.heightIn(min = 64.dp).padding(vertical = 8.dp),
+    SettingsCard(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 2.dp), spacing = 0.dp) {
+        entries.forEach { (name, description) ->
+            Row(Modifier.fillMaxWidth().clickable { open(name) }.heightIn(min = 74.dp).padding(vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(name, fontWeight = FontWeight.Normal, fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurface)
-                    Text(description, fontSize = 12.sp, lineHeight = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(description, fontSize = 13.sp, lineHeight = 18.sp,
+                        color = LocalMarkdownChatTheme.current?.muted ?: MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                LineIcon("chevron", Modifier.size(17.dp), MaterialTheme.colorScheme.onSurfaceVariant)
+                LineIcon("chevron", Modifier.size(17.dp),
+                    (LocalMarkdownChatTheme.current?.muted ?: MaterialTheme.colorScheme.onSurfaceVariant).copy(alpha = .7f))
             }
-            if (index < entries.lastIndex) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .6f))
         }
     }
 }
