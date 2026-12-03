@@ -29,13 +29,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** Keep workspace chrome on the same fonts and light/dark tokens as the conversation. */
+/** Workspace chrome keeps its own white style, independently of chat. */
 @Composable
 internal fun WorkspaceTheme(content: @Composable () -> Unit) {
-    val palette = rememberMarkdownTheme()
+    WorkspaceTheme(rememberWorkspaceTheme(), AppColors, content)
+}
+
+@Composable
+internal fun WorkspaceTheme(palette: MarkdownTheme, baseColors: ColorScheme, content: @Composable () -> Unit) {
     val family = rememberChatBodyFamily()
     val base = MaterialTheme.typography
-    val colors = palette.chatColorScheme(MaterialTheme.colorScheme).copy(
+    val colors = palette.chatColorScheme(baseColors).copy(
         primary = palette.secondary, onPrimary = palette.page,
         secondary = palette.secondary, onSecondary = palette.page,
         background = palette.page, onBackground = palette.text,
@@ -122,6 +126,7 @@ internal fun WorkspaceStartPage(onOpenTab: (Int) -> Unit, onOpenAddress: (String
     var moreOpen by remember { mutableStateOf(false) }
     val keyboard = LocalSoftwareKeyboardController.current
     val colors = MaterialTheme.colorScheme
+    val muted = LocalMarkdownChatTheme.current?.muted ?: colors.onSurfaceVariant
     val titleFamily = rememberChatTitleFamily()
     val bodyFamily = rememberChatBodyFamily()
     val addressRadius = maxOf(56.dp, with(LocalDensity.current) { 24.sp.toDp() } + 20.dp) / 2
@@ -130,26 +135,26 @@ internal fun WorkspaceStartPage(onOpenTab: (Int) -> Unit, onOpenAddress: (String
     }
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 18.dp)) {
         Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(addressRadius), color = Color.White,
-            contentColor = ChatPalette.text, tonalElevation = 0.dp, shadowElevation = 0.dp,
+            contentColor = colors.onSurface, tonalElevation = 0.dp, shadowElevation = 0.dp,
             border = BorderStroke(1.dp, Color(0xFF606060))) {
             Row(Modifier.fillMaxWidth().heightIn(min = addressRadius * 2).padding(start = 16.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                LineIcon("search", Modifier.size(19.dp), ChatPalette.secondary)
+                LineIcon("search", Modifier.size(19.dp), colors.onSurfaceVariant)
                 BasicTextField(address, { address = it }, Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 10.dp)
                     .semantics { contentDescription = "搜索或输入网址" }, singleLine = true,
                     textStyle = LocalTextStyle.current.copy(fontFamily = bodyFamily, fontWeight = FontWeight.Normal,
-                        fontSize = 15.sp, lineHeight = 24.sp, color = ChatPalette.text),
-                    cursorBrush = SolidColor(ChatPalette.secondary),
+                        fontSize = 15.sp, lineHeight = 24.sp, color = colors.onSurface),
+                    cursorBrush = SolidColor(colors.onSurfaceVariant),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
                     keyboardActions = KeyboardActions(onGo = { openAddress() }),
                     decorationBox = { field -> Box {
                         if (address.isBlank()) Text("搜索或输入网址", fontFamily = bodyFamily,
-                            fontSize = 15.sp, lineHeight = 24.sp, color = ChatPalette.muted)
+                            fontSize = 15.sp, lineHeight = 24.sp, color = muted)
                         field()
                     } })
                 IconButton(::openAddress, enabled = address.isNotBlank(),
                     modifier = Modifier.size(44.dp).chatPressFeedback().semantics { contentDescription = "打开地址" }) {
                     LineIcon("arrow-right", Modifier.size(19.dp),
-                        if (address.isNotBlank()) ChatPalette.secondary else ChatPalette.muted.copy(alpha = .45f))
+                        if (address.isNotBlank()) colors.onSurfaceVariant else muted.copy(alpha = .45f))
                 }
             }
         }

@@ -20,9 +20,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -48,13 +50,16 @@ internal fun FrostedChatHeader(
     val background = ChatPalette.page
     val foreground = MaterialTheme.colorScheme.onBackground
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+    val hardwareAccelerated = LocalView.current.isHardwareAccelerated
     var headerTopPx by remember { mutableFloatStateOf(0f) }
     var titleBottomPx by remember { mutableFloatStateOf(Float.NaN) }
     Box(modifier.fillMaxWidth().onGloballyPositioned {
         headerTopPx = it.positionInRoot().y
     }) {
         Box(Modifier.matchParentSize()
-            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+            .then(if (hardwareAccelerated) Modifier.graphicsLayer {
+                compositingStrategy = CompositingStrategy.Offscreen
+            } else Modifier)
             .drawWithCache {
                 // Anchor the transition to the actual title, including font scaling/insets.
                 // The project subtitle participates in the fade instead of sitting on a solid slab.
@@ -68,11 +73,20 @@ internal fun FrostedChatHeader(
                 val mask = Brush.verticalGradient(
                     *stops.map { (position, alpha) -> position to Color.White.copy(alpha = alpha) }.toTypedArray(),
                     startY = fadeStart, endY = size.height)
+                val fallback = Brush.verticalGradient(
+                    *stops.map { (position, alpha) -> position to background.copy(alpha = .90f * alpha) }.toTypedArray(),
+                    startY = fadeStart, endY = size.height)
                 onDrawWithContent {
-                    drawContent()
-                    drawRect(surface)
-                    // Fade the blur and its fallback too, so neither leaves a bottom seam.
-                    drawRect(mask, blendMode = BlendMode.DstIn)
+                    if (drawContext.canvas.nativeCanvas.isHardwareAccelerated) {
+                        drawContent()
+                        drawRect(surface)
+                        // Mask only the isolated decoration layer on the GPU.
+                        drawRect(mask, blendMode = BlendMode.DstIn)
+                    } else {
+                        // Bitmap screenshots and software rendering do not isolate this
+                        // layer. DstIn here would erase the page below the header too.
+                        drawRect(fallback)
+                    }
                 }
             }) {
             FrostedBackdrop(state, background, Modifier.matchParentSize())

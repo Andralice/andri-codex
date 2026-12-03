@@ -1,6 +1,6 @@
 # Andri Android
 
-Andri Android 原生客户端，当前源码版本为 0.1.124（versionCode 125），最低 Android 8.0。当前分支正在切换到账号密码登录和独立工作区；82 已退役，不再作为默认服务器。
+Andri Android 原生客户端，当前源码版本为 0.1.125（versionCode 126），最低 Android 8.0。当前分支正在切换到账号密码登录和独立工作区；82 已退役，不再作为默认服务器。
 
 ## 安装和连接
 

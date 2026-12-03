@@ -10,7 +10,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import org.json.JSONObject
 
-/** Shared conversation/workspace palette; unrelated screens retain the application theme. */
+/** Conversation palette; settings/workspace use their own light tokens. */
 internal class MarkdownTheme(val dark: Boolean, val tokens: JSONObject) {
     fun color(name: String) = Color(android.graphics.Color.parseColor(tokens.getString(name)))
     val page get() = color("page")
@@ -26,11 +26,23 @@ internal class MarkdownTheme(val dark: Boolean, val tokens: JSONObject) {
 
 @Composable
 internal fun rememberMarkdownTheme(dark: Boolean = isSystemInDarkTheme()): MarkdownTheme {
+    return rememberPageTheme(dark, "light")
+}
+
+@Composable
+internal fun rememberWorkspaceTheme(dark: Boolean = isSystemInDarkTheme()): MarkdownTheme {
+    return rememberPageTheme(dark, "workspaceLight")
+}
+
+@Composable
+private fun rememberPageTheme(dark: Boolean, lightSection: String): MarkdownTheme {
     val context = LocalContext.current
     val themes = remember(context) {
         context.assets.open("markdown/theme.json").bufferedReader().use { JSONObject(it.readText()) }
     }
-    return remember(themes, dark) { MarkdownTheme(dark, themes.getJSONObject(if (dark) "dark" else "light")) }
+    return remember(themes, dark, lightSection) {
+        MarkdownTheme(dark, themes.getJSONObject(if (dark) "dark" else lightSection))
+    }
 }
 
 internal val LocalMarkdownChatTheme = staticCompositionLocalOf<MarkdownTheme?> { null }
