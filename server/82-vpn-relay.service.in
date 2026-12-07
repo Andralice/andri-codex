@@ -1,0 +1,21 @@
+[Unit]
+Description=Authenticated 82 VPN management and HTTP CONNECT relay API
+After=network-online.target v2rayn-on-demand.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vpn-relay
+Group=vpn-relay
+EnvironmentFile=/etc/82-vpn-relay.env
+ExecStart=/usr/bin/python3 /usr/local/libexec/82-vpn-relay.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
