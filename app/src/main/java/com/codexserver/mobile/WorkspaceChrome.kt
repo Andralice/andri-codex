@@ -116,6 +116,7 @@ internal fun workspaceTabIcon(kind: Int): String = when (kind) {
     4 -> "chat"
     5 -> "eye"
     6 -> "terminal"
+    8 -> "description"
     else -> "plus"
 }
 
@@ -173,7 +174,7 @@ internal fun WorkspaceStartPage(onOpenTab: (Int) -> Unit, onOpenAddress: (String
                 }
             }
         }
-        listOf(0 to "文件", 1 to "变更", 6 to "终端", 4 to "侧边聊天").chunked(2).forEach { row ->
+        listOf(0 to "文件", 1 to "变更", 6 to "终端", 4 to "侧边聊天", 8 to "工作簿").chunked(2).forEach { row ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 row.forEach { (kind, title) ->
                     Surface(onClick = { onOpenTab(kind) }, modifier = Modifier.weight(1f).padding(vertical = 5.dp).chatPressFeedback(),

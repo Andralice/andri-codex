@@ -36,7 +36,7 @@ internal data class WorkspaceSessionState(
     val activeTab: WorkspaceTabState? get() = tabs.firstOrNull { it.id == activeTabId }
 
     fun openTab(kind: Int, title: String = workspaceTabTitle(kind), location: String = ""): WorkspaceSessionState {
-        require(kind in 0..7)
+        require(kind in 0..8)
         val opened = WorkspaceTabState(java.util.UUID.randomUUID().toString(), kind, title, location)
         return copy(tab = kind, tabs = tabs + opened, activeTabId = opened.id,
             directory = if (kind == 0 && location.isNotBlank()) location else directory,
@@ -149,7 +149,7 @@ internal data class WorkspaceSessionState(
     companion object {
         fun decode(value: String): WorkspaceSessionState = runCatching {
             val json = JSONObject(value)
-            val tabs = setOf(0, 1, 2, 3, 4, 5, 6, 7)
+            val tabs = setOf(0, 1, 2, 3, 4, 5, 6, 7, 8)
             val back = json.optInt("returnTab").takeIf { it in 0..7 } ?: 0
             val previews = json.optJSONArray("previews")?.let { array ->
                 (0 until array.length()).mapNotNull { array.optString(it).takeIf(String::isNotBlank) }.takeLast(40)
@@ -210,6 +210,7 @@ internal fun workspaceTabTitle(kind: Int): String = when (kind) {
     4 -> "侧边聊天"
     5 -> "预览"
     6 -> "终端"
+    8 -> "工作簿"
     else -> "新标签页"
 }
 

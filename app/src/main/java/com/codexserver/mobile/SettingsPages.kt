@@ -53,6 +53,7 @@ internal fun SettingsHost(vm: MobileViewModel, homeOpen: Boolean, dismiss: () ->
             "后台连接" -> BackgroundConnectionSettingsPage(back)
             "模型网络路线" -> ModelRoutePage(vm, back)
             "模型供应商" -> ModelProvidersPage(vm, back)
+            "模型使用情况" -> ModelUsagePage(vm, back)
             "全局指令" -> GlobalInstructionsPage(vm, back)
             "服务器与 SSH" -> SettingsDetail(back, "服务器与 SSH", text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -94,6 +95,7 @@ private fun SettingsMenu(vm: MobileViewModel, open: (String) -> Unit) {
         "任务通知" to "管理任务提醒和系统通知",
         "模型网络路线" to "查看与切换模型网络路线",
         "模型供应商" to "配置兼容 OpenAI Responses 的模型接口",
+        "模型使用情况" to "查看累计消耗的 token 数量",
         "全局指令" to "管理默认工作约束",
         "关于与更新" to "查看版本信息与更新记录"
     ).filterNot { (name, _) ->

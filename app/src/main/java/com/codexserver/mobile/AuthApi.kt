@@ -41,6 +41,9 @@ internal data class AuthResult(
     val accessExpiresIn: Int
 )
 
+internal data class WorkbookItem(val id: String, val kind: String, val data: JSONObject,
+    val revision: Int, val createdAt: Long, val updatedAt: Long, val deleted: Boolean)
+
 internal class AuthHttpException(val statusCode: Int, message: String) : IllegalStateException(message)
 
 internal class AuthApi(context: Context) {
@@ -133,6 +136,46 @@ internal class AuthApi(context: Context) {
     suspend fun resetMemberPassword(userId: String, password: String) = withContext(Dispatchers.IO) {
         request("PUT", "/v1/admin/users/${userId.safePathSegment()}/password", usableAccessToken(),
             JSONObject().put("password", password))
+    }
+
+    suspend fun listWorkbookItems(kind: String = "", since: Long = 0L, includeDeleted: Boolean = false): Pair<List<WorkbookItem>, Long> = withContext(Dispatchers.IO) {
+        require(kind.isBlank() || kind in setOf("task", "daily", "note", "review", "template"))
+        val token = usableAccessToken()
+        val items = mutableListOf<WorkbookItem>()
+        var offset = 0
+        var serverTime = System.currentTimeMillis()
+        while (true) {
+            val query = buildList {
+                if (kind.isNotBlank()) add("kind=${java.net.URLEncoder.encode(kind, "UTF-8")}")
+                if (since > 0L) add("since=$since")
+                if (includeDeleted) add("includeDeleted=true")
+                add("limit=2"); add("offset=$offset")
+            }.joinToString("&")
+            val response = request("GET", "/v1/workbook/items?$query", token)
+            val rows = response.optJSONArray("items") ?: JSONArray()
+            (0 until rows.length()).mapNotNullTo(items) { rows.optJSONObject(it)?.let(::workbookItemFrom) }
+            serverTime = response.optLong("serverTime", serverTime)
+            if (rows.length() < 2) break
+            offset += rows.length()
+        }
+        items to serverTime
+    }
+
+    suspend fun createWorkbookItem(kind: String, data: JSONObject): WorkbookItem = withContext(Dispatchers.IO) {
+        require(kind in setOf("task", "daily", "note", "review", "template"))
+        request("POST", "/v1/workbook/items", usableAccessToken(), JSONObject().put("kind", kind).put("data", data))
+            .getJSONObject("item").let(::workbookItemFrom)
+    }
+
+    suspend fun updateWorkbookItem(item: WorkbookItem, kind: String = item.kind, data: JSONObject = item.data): WorkbookItem = withContext(Dispatchers.IO) {
+        request("PUT", "/v1/workbook/items/${item.id.safePathSegment()}", usableAccessToken(),
+            JSONObject().put("kind", kind).put("data", data).put("revision", item.revision))
+            .getJSONObject("item").let(::workbookItemFrom)
+    }
+
+    suspend fun archiveWorkbookItem(item: WorkbookItem): WorkbookItem = withContext(Dispatchers.IO) {
+        request("DELETE", "/v1/workbook/items/${item.id.safePathSegment()}", usableAccessToken(), JSONObject().put("revision", item.revision))
+            .getJSONObject("item").let(::workbookItemFrom)
     }
 
     fun accessToken(): String = secrets.get("accessToken")
@@ -239,6 +282,11 @@ internal class AuthApi(context: Context) {
         workspaceRoot = value.getString("workspaceRoot"),
         hostKeyFingerprint = value.getString("hostKeyFingerprint"), ownerManaged = value.optBoolean("ownerManaged")
     )
+
+    private fun workbookItemFrom(value: JSONObject) = WorkbookItem(
+        id = value.getString("id"), kind = value.getString("kind"), data = value.optJSONObject("data") ?: JSONObject(),
+        revision = value.getInt("revision"), createdAt = value.optLong("createdAt"),
+        updatedAt = value.optLong("updatedAt"), deleted = value.optBoolean("deleted"))
 
     private fun String.safePathSegment(): String {
         require(matches(Regex("[a-f0-9]{32}"))) { "无效的账号或服务器标识" }

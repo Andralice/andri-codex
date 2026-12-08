@@ -1,0 +1,26 @@
+[Unit]
+Description=Private fixed-upstream model relay for Andri member accounts
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+ExecStart=/bin/bash -c '. /home/ubuntu/.codex/wyy22.env; exec /usr/bin/python3 -B /opt/andri/multiuser/server/member_model_relay.py'
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

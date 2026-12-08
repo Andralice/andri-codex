@@ -78,16 +78,32 @@ def save(params):
     secrets_path = home / "provider-secrets.json"
     profiles = _read(profiles_path, {"providers": []})
     secrets = _read(secrets_path, {})
-    if any(p.get("model") == model and p.get("id") != provider_id for p in profiles.get("providers", [])):
+    if any(p.get("id") == provider_id for p in profiles.get("providers", [])):
+        raise ValueError("这个供应商标识已经存在，请使用新的标识。")
+    if any(p.get("model") == model for p in profiles.get("providers", [])):
         raise ValueError("另一个供应商已使用这个模型名称，请改用唯一的模型名称。")
     row = {"id": provider_id, "name": name, "base_url": base_url,
            "wire_api": wire_api, "model": model}
-    profiles["providers"] = [p for p in profiles.get("providers", []) if p.get("id") != provider_id]
     profiles["providers"].append(row)
     secrets["ANDRI_PROVIDER_" + provider_id.upper().replace("-", "_") + "_API_KEY"] = api_key.strip()
     _atomic_json(profiles_path, profiles)
     _atomic_json(secrets_path, secrets)
     return row
+
+
+def delete(provider_id):
+    provider_id = str(provider_id or "").strip().lower()
+    profiles_path = _home() / "providers.json"
+    secrets_path = _home() / "provider-secrets.json"
+    profiles = _read(profiles_path, {"providers": []})
+    matching = [row for row in profiles.get("providers", []) if row.get("id") == provider_id]
+    if not matching:
+        raise ValueError("找不到这个供应商配置。")
+    profiles["providers"] = [row for row in profiles.get("providers", []) if row.get("id") != provider_id]
+    secrets = _read(secrets_path, {})
+    secrets.pop("ANDRI_PROVIDER_" + provider_id.upper().replace("-", "_") + "_API_KEY", None)
+    _atomic_json(profiles_path, profiles)
+    _atomic_json(secrets_path, secrets)
 
 
 def load_environment():

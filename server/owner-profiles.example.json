@@ -1,0 +1,23 @@
+{
+  "memberIsolationReady": false,
+  "protectedDestinations": [],
+  "memberWorkspace": {
+    "name": "Andri 项目工作区",
+    "host": "replace-before-deploy.example.invalid",
+    "port": 22,
+    "usernamePrefix": "andri-",
+    "workspaceRootBase": "/var/lib/andri-members",
+    "hostKeyFingerprint": "SHA256:REPLACE_WITH_VERIFIED_FINGERPRINT_00000000000000000000000000000000"
+  },
+  "profiles": [
+    {
+      "id": "owner-andri",
+      "name": "Andri 新服务器",
+      "host": "replace-before-deploy.example.invalid",
+      "port": 22,
+      "username": "replace-me",
+      "workspaceRoot": "/replace-with/owner/workspace",
+      "hostKeyFingerprint": "SHA256:REPLACE_WITH_VERIFIED_FINGERPRINT_00000000000000000000000000000000"
+    }
+  ]
+}

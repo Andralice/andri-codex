@@ -1,0 +1,28 @@
+[Unit]
+Description=Provision isolated Andri member accounts and network rules
+Requires=andri-multiuser-auth.service
+After=network-online.target andri-multiuser-auth.service
+Before=ssh.service sshd.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=@REPO@
+ExecStart=/usr/bin/python3 -B @REPO@/server/provision_member_accounts.py --data-dir /var/lib/andri-auth --owner-profiles /etc/andri/owner-profiles.json
+UMask=0077
+# The root provisioner applies per-member ACLs to configured owner homes when
+# an owner profile shares the Andri host. Its code limits those writes to
+# canonical paths from the root-owned profile file.
+ProtectHome=false
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=false
+# The root-only provisioner needs shadow-utils to atomically replace account
+# databases in /etc and iptables to install per-UID egress rules.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

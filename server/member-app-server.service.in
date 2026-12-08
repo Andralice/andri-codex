@@ -1,0 +1,28 @@
+[Unit]
+Description=Codex app-server for isolated Andri account %i
+After=network.target
+
+[Service]
+Type=simple
+User=%i
+Group=%i
+Environment=HOME=/var/lib/andri-members/%i
+Environment=CODEX_HOME=/var/lib/andri-members/%i/.codex
+WorkingDirectory=/var/lib/andri-members/%i/workspace
+ExecStart=/usr/local/bin/codex app-server --listen unix:///var/lib/andri-members/%i/.codex/mobile-control/app-server.sock
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+ReadWritePaths=/tmp /var/lib/andri-members/%i
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

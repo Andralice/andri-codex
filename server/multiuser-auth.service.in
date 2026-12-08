@@ -1,0 +1,27 @@
+[Unit]
+Description=Andri multi-user authentication API
+After=network.target
+
+[Service]
+Type=simple
+User=andri-auth
+Group=andri-auth
+WorkingDirectory=@REPO@
+ExecStart=/usr/bin/python3 -B @REPO@/server/multiuser_auth.py --data-dir /var/lib/andri-auth --owner-profiles /etc/andri/owner-profiles.json --listen 127.0.0.1 --port 8760
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/andri-auth
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

@@ -211,6 +211,7 @@ class Backend:
         self.rpc.close()
         for future in pending.values():
             future.set_exception(ConnectionError("Backend disconnected; request not replayed"))
+        self.session.backend_disconnected(self.name)
 
 
 class Session:
@@ -226,6 +227,19 @@ class Session:
         self.server_answered = set()
         self.server_request_lock = threading.Lock()
         self.server_request_sequence = 0
+        self.closed = False
+
+    def backend_disconnected(self, name):
+        # The phone's socket can outlive a restarted backend. Keeping it open
+        # would retain its ready-thread and approval IDs against a new writer.
+        # Force the normal phone reconnect/resume flow; never replay a write.
+        # An unused optional desktop connection must not interrupt mobile work.
+        if self.closed or (name != "mobile" and name not in self.owners.values()):
+            return
+        try:
+            self.client.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def server_request(self, name, original_id):
         with self.server_request_lock:
@@ -298,6 +312,19 @@ class Session:
             raise ValueError("模型目录尚未配置为可重载的服务器目录。")
         return path
 
+    def active_provider_id(self):
+        config_path = Path.home() / ".codex" / "config.toml"
+        try:
+            for line in config_path.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if stripped.startswith("model_provider") and "=" in stripped:
+                    key, value = stripped.split("=", 1)
+                    if key.strip() == "model_provider":
+                        return value.strip().strip("\"'")
+        except OSError:
+            pass
+        return ""
+
     def activate_provider(self, provider):
         provider_id = provider["id"]
         env_key = "ANDRI_PROVIDER_" + provider_id.upper().replace("-", "_") + "_API_KEY"
@@ -342,7 +369,6 @@ class Session:
                 result = {"providers": rows, "activation": phase}
             elif method == "andri/providers/save":
                 row = model_providers.save(params)
-                self.activate_provider(row)
                 self.queue_provider_restart()
                 result = {"provider": row, "activation": "waiting_for_idle"}
             elif method == "andri/providers/activate":
@@ -352,6 +378,13 @@ class Session:
                 self.activate_provider(row)
                 self.queue_provider_restart()
                 result = {"provider": row, "activation": "waiting_for_idle"}
+            elif method == "andri/providers/delete":
+                provider_id = str(params.get("id", "")).strip().lower()
+                if self.active_provider_id() == provider_id:
+                    raise ValueError("当前正在使用这个供应商，请先切换到其他模型后再删除。")
+                model_providers.delete(provider_id)
+                self.queue_provider_restart()
+                result = {"deleted": provider_id, "activation": "waiting_for_idle"}
             else:
                 raise ValueError("不支持的供应商操作。")
             self.client.send({"id": request_id, "result": result})
@@ -520,6 +553,7 @@ class Session:
             self.route(method, params).send(message)
 
     def close(self):
+        self.closed = True
         for backend in list(self.backends.values()):
             backend.close()
 

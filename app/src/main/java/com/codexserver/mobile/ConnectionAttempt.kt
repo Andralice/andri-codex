@@ -14,6 +14,8 @@ internal suspend fun awaitConnectionAttempt(
         withTimeout(timeoutMillis) { worker.await() }
     } catch (error: Exception) {
         // Closing a socket can itself block in a third-party library. Keep it off the UI thread.
+        ConnectionDiagnostics.event("connection_attempt_aborted", org.json.JSONObject()
+            .put("errorType", error::class.java.simpleName).put("reason", connectionErrorCategory(error)))
         CoroutineScope(Dispatchers.IO).launch { abort() }
         throw error
     } finally {

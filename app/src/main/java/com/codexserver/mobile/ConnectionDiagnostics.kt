@@ -35,6 +35,7 @@ internal object ConnectionDiagnostics {
                 .put("time", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US).format(Date(now)))
                 .put("event", name)
                 .put("appVersion", BuildConfig.VERSION_NAME)
+                .put("elapsedRealtimeMs", SystemClock.elapsedRealtime())
             network?.let { event.put("network", it) }
             synchronized(this) {
                 if (name == "connection_lost" && lastDisconnectAt == null) lastDisconnectAt = SystemClock.elapsedRealtime()
@@ -83,11 +84,26 @@ internal object ConnectionDiagnostics {
     fun logFile(context: Context): File = File(context.filesDir, "$DIRECTORY/$FILE_NAME")
 
     /** Call off the main thread. Flush queued events before the selected document is written. */
-    fun export(context: Context, uri: Uri) {
+    fun export(context: Context, uri: Uri, fromMillis: Long? = null, toMillis: Long? = null) {
+        require(fromMillis == null || toMillis == null || fromMillis <= toMillis) { "开始时间不能晚于结束时间" }
         writer.submit {
             val file = logFile(context)
+            val selected = if (!file.exists()) emptyList() else file.useLines { lines ->
+                lines.mapNotNull { line ->
+                    runCatching { JSONObject(line) }.getOrNull()?.takeIf { event ->
+                        val timestamp = event.optLong("ts", Long.MIN_VALUE)
+                        (fromMillis == null || timestamp >= fromMillis) && (toMillis == null || timestamp <= toMillis)
+                    }?.toString()
+                }.toList()
+            }
             val output = checkNotNull(context.contentResolver.openOutputStream(uri, "wt")) { "无法打开导出文件" }
-            output.use { out -> if (file.exists()) file.inputStream().use { it.copyTo(out) } }
+            output.bufferedWriter(Charsets.UTF_8).use { out ->
+                out.appendLine(JSONObject().put("event", "export_summary")
+                    .put("fromTime", fromMillis?.let { SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US).format(Date(it)) } ?: "all")
+                    .put("toTime", toMillis?.let { SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US).format(Date(it)) } ?: "all")
+                    .put("eventCount", selected.size).toString())
+                selected.forEach { out.appendLine(it) }
+            }
         }.get()
     }
 }

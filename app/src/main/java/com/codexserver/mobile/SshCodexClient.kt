@@ -308,6 +308,8 @@ class SshCodexClient(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val ids = AtomicLong(1)
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<JSONObject>>()
+    private val pendingMethods = ConcurrentHashMap<Long, String>()
+    private val chatDeltaEvents = java.util.concurrent.atomic.AtomicLong()
     private val pendingSettings = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
     private val ephemeralThreadIds = ConcurrentHashMap.newKeySet<String>()
     private val ephemeralTextRuns = ConcurrentHashMap<String, EphemeralTextRun>()
@@ -452,6 +454,14 @@ class SshCodexClient(
                     val message = runCatching { JSONObject(value) }.getOrNull() ?: return
                     val method = message.text("method")
                     val params = message.optJSONObject("params")
+                    val deltaSample = !method.endsWith("/delta") || chatDeltaEvents.incrementAndGet() % 25L == 1L
+                    if ((method.startsWith("thread/") || method.startsWith("turn/") || method.startsWith("item/")) && deltaSample) {
+                        val threadId = params?.text("threadId").orEmpty()
+                        ConnectionDiagnostics.event("chat_notification", JSONObject()
+                            .put("diagnosticId", diagnosticId).put("method", method)
+                            .put("threadKey", threadId.takeIf { it.isNotBlank() }?.hashCode()?.let(Integer::toHexString).orEmpty())
+                            .put("deltaSample", method.endsWith("/delta")).put("hasRequestId", message.has("id")))
+                    }
                     val startedThread = if (method == "thread/started") params?.optJSONObject("thread") else null
                     if (startedThread?.optBoolean("ephemeral") == true) {
                         startedThread.text("id").takeIf { it.isNotBlank() }?.let(ephemeralThreadIds::add)
@@ -472,7 +482,14 @@ class SshCodexClient(
                         params?.optJSONObject("threadSettings")?.let { pendingSettings[threadId]?.complete(it) }
                     }
                     if (!message.has("method") && message.has("id")) {
-                        val waiter = pending.remove(message.optLong("id", -1)) ?: return
+                        val requestId = message.optLong("id", -1)
+                        val waiter = pending.remove(requestId) ?: return
+                        val rpcMethod = pendingMethods[requestId].orEmpty()
+                        if (rpcMethod.startsWith("thread/") || rpcMethod.startsWith("turn/")) {
+                            ConnectionDiagnostics.event("chat_rpc_response", JSONObject()
+                                .put("diagnosticId", diagnosticId).put("method", rpcMethod)
+                                .put("requestId", requestId).put("success", !message.has("error")))
+                        }
                         if (message.has("error")) waiter.completeExceptionally(IllegalStateException(
                             message.optJSONObject("error")?.text("message").orEmpty().ifBlank { "服务器请求失败" }
                         )) else waiter.complete(message.optJSONObject("result") ?: JSONObject())
@@ -569,6 +586,10 @@ class SshCodexClient(
 
     internal suspend fun activateModelProvider(id: String) {
         request("andri/providers/activate", JSONObject().put("id", id))
+    }
+
+    internal suspend fun deleteModelProvider(id: String) {
+        request("andri/providers/delete", JSONObject().put("id", id))
     }
 
     suspend fun listThreads(firstPageOnly: Boolean = false): List<CodexThread> {
@@ -1661,7 +1682,12 @@ class SshCodexClient(
         val id = ids.getAndIncrement()
         val deferred = CompletableDeferred<JSONObject>()
         pending[id] = deferred
+        pendingMethods[id] = method
         val startedAt = System.nanoTime()
+        if (method.startsWith("thread/") || method.startsWith("turn/")) {
+            ConnectionDiagnostics.event("chat_rpc_started", JSONObject().put("diagnosticId", diagnosticId)
+                .put("method", method).put("requestId", id))
+        }
         var succeeded = false
         val recordTiming = method in setOf("initialize", "thread/list", "thread/resume", "thread/read", "thread/turns/list")
         try {
@@ -1672,11 +1698,29 @@ class SshCodexClient(
             succeeded = true
             return result
         } catch (error: TimeoutCancellationException) {
+            if (method.startsWith("thread/") || method.startsWith("turn/")) {
+                ConnectionDiagnostics.event("chat_rpc_failed", JSONObject().put("diagnosticId", diagnosticId)
+                    .put("method", method).put("requestId", id).put("errorType", error::class.java.simpleName)
+                    .put("reason", "timeout"))
+            }
             throw IOException(method + " 等待响应超时，请刷新状态后再操作，避免重复发送", error)
+        } catch (error: Exception) {
+            if (method.startsWith("thread/") || method.startsWith("turn/")) {
+                ConnectionDiagnostics.event("chat_rpc_failed", JSONObject().put("diagnosticId", diagnosticId)
+                    .put("method", method).put("requestId", id).put("errorType", error::class.java.simpleName)
+                    .put("reason", connectionErrorCategory(error)))
+            }
+            throw error
         } finally {
             pending.remove(id)
+            pendingMethods.remove(id)
+            val requestElapsed = (System.nanoTime() - startedAt) / 1_000_000
+            if (succeeded && (method.startsWith("thread/") || method.startsWith("turn/"))) {
+                ConnectionDiagnostics.event("chat_rpc_completed", JSONObject().put("diagnosticId", diagnosticId)
+                    .put("method", method).put("requestId", id).put("elapsedMs", requestElapsed))
+            }
             if (recordTiming) {
-                val elapsed = (System.nanoTime() - startedAt) / 1_000_000
+                val elapsed = requestElapsed
                 android.util.Log.d("AndriConnection", "[$diagnosticId] rpc=$method elapsed=${elapsed}ms success=$succeeded")
                 recordConnectionTiming("rpc-$method", (System.nanoTime() - connectionStartedAt) / 1_000_000,
                     JSONObject().put("requestMs", elapsed).put("success", succeeded))
@@ -1697,12 +1741,13 @@ class SshCodexClient(
         }
     }
 
-    private fun disconnect(error: Exception, report: Boolean) {
+    private fun disconnect(error: Exception, report: Boolean, initiatedBy: String = "transport") {
         if (!closed.compareAndSet(false, true)) return
         ConnectionDiagnostics.event("transport_closed", JSONObject()
             .put("diagnosticId", diagnosticId)
             .put("errorType", error::class.java.simpleName)
             .put("reason", connectionErrorCategory(error))
+            .put("initiatedBy", initiatedBy)
             .put("reportToViewModel", report)
             .put("sshConnectedBeforeClose", session?.isConnected == true)
             .put("channelConnectedBeforeClose", channel?.isConnected == true)
@@ -1723,7 +1768,8 @@ class SshCodexClient(
     fun isAlive(): Boolean = !closed.get() &&
         session?.isConnected == true && channel?.isConnected == true && websocket?.isOpen == true
 
-    fun close() = disconnect(IOException("连接已关闭"), report = false)
+    fun close() = close("close_api_unspecified")
+    fun close(initiatedBy: String) = disconnect(IOException("连接已关闭"), report = false, initiatedBy = initiatedBy)
 
     companion object {
         const val RELEASE_ROOT = "/var/lib/andri-downloads/releases/"

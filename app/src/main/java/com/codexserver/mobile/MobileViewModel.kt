@@ -525,6 +525,35 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     internal var modelProviders by mutableStateOf<List<ModelProviderProfile>>(emptyList())
     internal var modelProvidersBusy by mutableStateOf(false)
     internal var modelProvidersMessage by mutableStateOf("")
+    private var modelTokenUsageRevision by mutableIntStateOf(0)
+
+    internal fun modelTokenUsage(): ModelTokenUsage {
+        modelTokenUsageRevision
+        val key = modelTokenUsagePreferenceKey() ?: return ModelTokenUsage()
+        val snapshots = runCatching { JSONObject(settings.getString(key, "{}").orEmpty()) }
+            .getOrDefault(JSONObject())
+        return aggregateTokenUsage(snapshots)
+    }
+
+    private fun modelTokenUsagePreferenceKey(): String? {
+        val accountId = authUser?.id?.takeIf { it.isNotBlank() } ?: return null
+        val profileId = selectedProfileId.takeIf { it.isNotBlank() } ?: return null
+        return "model.tokenUsage.$accountId.$profileId"
+    }
+
+    private fun recordModelTokenUsage(params: JSONObject) {
+        val key = modelTokenUsagePreferenceKey() ?: return
+        val snapshot = tokenUsageSnapshot(params) ?: return
+        val threadId = snapshot.getString("threadId")
+        val snapshots = runCatching { JSONObject(settings.getString(key, "{}").orEmpty()) }
+            .getOrDefault(JSONObject())
+        val previous = snapshots.optJSONObject(threadId)
+        if (previous != null && snapshot.optLong("totalTokens") < previous.optLong("totalTokens")) return
+        if (previous?.toString() == snapshot.toString()) return
+        snapshots.put(threadId, snapshot)
+        settings.edit().putString(key, snapshots.toString()).apply()
+        modelTokenUsageRevision++
+    }
 
     internal fun changeModelRoute(action: String) {
         if (authUser?.isOwner != true) {
@@ -586,7 +615,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 requireCurrent(connection)
                 val (rows, _) = connection.modelProviders()
                 modelProviders = rows
-                modelProvidersMessage = "配置已保存。服务器会等当前任务结束后安全重启；密钥只保存在服务器。"
+                modelProvidersMessage = "模型已添加到列表。服务器会等当前任务结束后安全重启以更新模型列表；密钥只保存在服务器。"
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 modelProvidersMessage = failure.message ?: "供应商配置保存失败。"
@@ -607,6 +636,25 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 modelProvidersMessage = failure.message ?: "供应商切换失败。"
+            } finally { modelProvidersBusy = false }
+        }
+    }
+
+    internal fun deleteModelProvider(id: String) {
+        val connection = client ?: run { modelProvidersMessage = "请先连接服务器。"; return }
+        if (modelProvidersBusy) return
+        modelProvidersBusy = true
+        modelProvidersMessage = ""
+        viewModelScope.launch {
+            try {
+                connection.deleteModelProvider(id)
+                requireCurrent(connection)
+                val (rows, _) = connection.modelProviders()
+                modelProviders = rows
+                modelProvidersMessage = "已删除模型及其服务器密钥。服务器会等当前任务结束后安全重启。"
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                modelProvidersMessage = failure.message ?: "删除模型失败。"
             } finally { modelProvidersBusy = false }
         }
     }
@@ -668,6 +716,76 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         private set
     var workspaceStatus by mutableStateOf("")
         private set
+    internal var workbookItems by mutableStateOf<List<WorkbookItem>>(emptyList())
+        private set
+    internal var workbookBusy by mutableStateOf(false)
+        private set
+    internal var workbookError by mutableStateOf("")
+        private set
+    private var workbookSyncAt = 0L
+
+    internal fun refreshWorkbook() {
+        if (workbookBusy || authUser == null) return
+        workbookBusy = true
+        workbookError = ""
+        viewModelScope.launch {
+            try {
+                val (items, serverTime) = authApi.listWorkbookItems(since = 0L)
+                workbookItems = items.filterNot { it.deleted }.sortedWith(compareByDescending<WorkbookItem> { it.updatedAt }.thenBy { it.id })
+                workbookSyncAt = serverTime
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                workbookError = failure.message ?: "工作簿加载失败"
+            } finally { workbookBusy = false }
+        }
+    }
+
+    internal fun createWorkbookItem(kind: String, data: JSONObject) {
+        if (workbookBusy || authUser == null) return
+        workbookBusy = true
+        workbookError = ""
+        viewModelScope.launch {
+            try {
+                val item = authApi.createWorkbookItem(kind, data)
+                workbookItems = listOf(item) + workbookItems
+                workbookSyncAt = maxOf(workbookSyncAt, item.updatedAt)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                workbookError = failure.message ?: "工作簿保存失败"
+            } finally { workbookBusy = false }
+        }
+    }
+
+    internal fun archiveWorkbookItem(item: WorkbookItem) {
+        if (workbookBusy) return
+        workbookBusy = true
+        workbookError = ""
+        viewModelScope.launch {
+            try {
+                authApi.archiveWorkbookItem(item)
+                workbookItems = workbookItems.filterNot { it.id == item.id }
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                workbookError = failure.message ?: "工作簿归档失败"
+            } finally { workbookBusy = false }
+        }
+    }
+
+    internal fun updateWorkbookItem(item: WorkbookItem, data: JSONObject) {
+        if (workbookBusy) return
+        workbookBusy = true
+        workbookError = ""
+        viewModelScope.launch {
+            try {
+                val updated = authApi.updateWorkbookItem(item, data = data)
+                workbookItems = workbookItems.map { if (it.id == updated.id) updated else it }
+                workbookSyncAt = maxOf(workbookSyncAt, updated.updatedAt)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                workbookError = failure.message ?: "工作簿更新失败"
+            } finally { workbookBusy = false }
+        }
+    }
     var globalInstructionsDocument by mutableStateOf<GlobalInstructionsDocument?>(null)
         private set
     var globalInstructionsDraft by mutableStateOf("")
@@ -1576,7 +1694,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         connected = false
         readyThreadIds.clear()
         client?.let { previous ->
-            previous.close()
+            previous.close("connect_replaced_previous")
         }
         sending.clear()
         requests.clear()
@@ -1619,7 +1737,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                         delay(2_000L)
                     }
                 }
-                awaitConnectionAttempt(abort = connection::close) { connection.connect() }
+                awaitConnectionAttempt(abort = { connection.close("connect_attempt_aborted") }) { connection.connect() }
                 if (client !== connection || !recovery.isCurrent(token)) return@launch
                 connected = true
                 connecting = false
@@ -1635,8 +1753,14 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 flushPendingChatDiagnostics()
                 checkForUpdate()
             } catch (e: Exception) {
-                if (e is CancellationException && e !is TimeoutCancellationException) throw e
-                viewModelScope.launch(Dispatchers.IO) { connection.close() }
+                if (e is CancellationException && e !is TimeoutCancellationException) {
+                    ConnectionDiagnostics.event("connection_attempt_cancelled", JSONObject()
+                        .put("diagnosticId", connection.diagnosticId).put("generation", token)
+                        .put("stage", connectionStage).put("foreground", inForeground)
+                        .put("reconnectEnabled", reconnectOnForeground))
+                    throw e
+                }
+                viewModelScope.launch(Dispatchers.IO) { connection.close("connect_attempt_failed") }
                 if (client === connection && recovery.isCurrent(token)) {
                     ConnectionKeepAliveService.clear(connection)
                     recovery.failed(token, connectionTime())
@@ -1667,6 +1791,9 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun cancelConnection() {
+        ConnectionDiagnostics.event("connection_cancel_requested", JSONObject()
+            .put("source", "cancel_button").put("diagnosticId", client?.diagnosticId.orEmpty())
+            .put("stage", connectionStage).put("foreground", inForeground))
         reconnectJob?.cancel()
         reconnectJob = null
         recovery.reset()
@@ -1676,7 +1803,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         client = null
         previous?.let {
             ConnectionKeepAliveService.clear(it)
-            viewModelScope.launch(Dispatchers.IO) { it.close() }
+            viewModelScope.launch(Dispatchers.IO) { it.close("cancel_button") }
         }
         connecting = false
         connected = false
@@ -1869,6 +1996,10 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             .put("connectionJobActive", connectionJob?.isActive == true), ConnectionDiagnostics.networkSnapshot(getApplication()))
         if (!reconnectOnForeground) return
         if (networkChanged || connected && client?.isAlive() != true) {
+            ConnectionDiagnostics.event("connection_cancel_requested", JSONObject()
+                .put("source", "background_maintenance")
+                .put("diagnosticId", client?.diagnosticId.orEmpty()).put("networkChanged", networkChanged)
+                .put("connected", connected).put("connecting", connecting))
             reconnectJob?.cancel()
             reconnectJob = null
             recovery.reset() // Reject events from the socket tied to the previous network.
@@ -1899,7 +2030,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         settings.edit().putBoolean("autoReconnect", false).apply()
         client?.let { connection ->
             ConnectionKeepAliveService.release(getApplication(), connection)
-            connection.close()
+            connection.close("user_disconnect")
         }
         ConnectionKeepAliveService.release(getApplication())
         client = null
@@ -2796,7 +2927,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             synchronizing = false
             connection?.let {
                 ConnectionKeepAliveService.clear(it)
-                it.close()
+                it.close("foreground_detected_dead_client")
             }
             client = null
             connected = false
@@ -2873,7 +3004,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         connected = false
         connecting = false
         ConnectionKeepAliveService.release(getApplication(), previous)
-        previous.close()
+        previous.close("package_replacement")
         status = "正在更新，返回后自动重连…"
     }
 
@@ -3630,7 +3761,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
             synchronizing = false
             connecting = false
             client?.let { ConnectionKeepAliveService.clear(it) }
-            client?.close()
+            client?.close("server_transport_error")
             client = null
             connected = false
             readyThreadIds.clear()
@@ -3646,6 +3777,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         val method = event.text("method")
         val params = event.optJSONObject("params") ?: JSONObject()
         val id = params.text("threadId")
+        if (method == "thread/tokenUsage/updated") recordModelTokenUsage(params)
         if (method == "item/tool/call" && event.has("id")) {
             val connection = client ?: return
             if (threadReads.isArchived(id) || !hasNativeWorkspaceTools(id)) {
@@ -4048,6 +4180,9 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        ConnectionDiagnostics.event("connection_session_cleared", JSONObject()
+            .put("diagnosticId", client?.diagnosticId.orEmpty()).put("connected", connected)
+            .put("connecting", connecting).put("connectionJobActive", connectionJob?.isActive == true))
         settings.unregisterOnSharedPreferenceChangeListener(taskStatusListener)
         flushAllAgentDeltas()
         historyJob?.cancel()

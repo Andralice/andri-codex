@@ -41,6 +41,9 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
@@ -1608,6 +1611,9 @@ private fun ReasoningEffortSlider(value: String, options: List<String>, model: S
 @Composable
 private fun ModelPicker(vm: MobileViewModel, enabled: Boolean = true) {
     var expanded by remember { mutableStateOf(false) }
+    val scrollState = rememberScrollState()
+    val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+    val menuHeight = (configuration.screenHeightDp - 180).coerceIn(220, 520).dp
     Box {
         Surface(onClick = { expanded = true }, enabled = enabled, shape = RoundedCornerShape(12.dp),
             modifier = Modifier.semantics { contentDescription = "选择模型，当前为 ${vm.model}" },
@@ -1622,9 +1628,44 @@ private fun ModelPicker(vm: MobileViewModel, enabled: Boolean = true) {
         DropdownMenu(expanded, { expanded = false }, shape = RoundedCornerShape(18.dp),
             containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp,
             shadowElevation = 8.dp, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
-            vm.availableModels.forEach { value ->
-                DropdownMenuItem(leadingIcon = { LineIcon("sliders") }, text = { Text(value + if (value == vm.model) "  ✓" else "") }, enabled = enabled,
-                    onClick = { vm.selectModel(value); expanded = false })
+            Box(Modifier.fillMaxWidth().height(menuHeight)) {
+                Column(Modifier.fillMaxSize().verticalScroll(scrollState).padding(end = 22.dp)) {
+                    vm.availableModels.forEach { value ->
+                        DropdownMenuItem(leadingIcon = { LineIcon("sliders") }, text = { Text(value + if (value == vm.model) "  ✓" else "") }, enabled = enabled,
+                            onClick = { vm.selectModel(value); expanded = false })
+                    }
+                }
+                ModelListScrollbar(scrollState, Modifier.align(Alignment.CenterEnd))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModelListScrollbar(state: ScrollState, modifier: Modifier = Modifier) {
+    val density = LocalDensity.current
+    val trackColor = MaterialTheme.colorScheme.outlineVariant
+    val thumbColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .72f)
+    BoxWithConstraints(modifier.width(18.dp).fillMaxHeight().padding(vertical = 8.dp),
+        contentAlignment = Alignment.TopCenter) {
+        val trackHeightPx = with(density) { maxHeight.toPx() }
+        val viewportPx = state.viewportSize.toFloat().coerceAtLeast(1f)
+        val contentPx = viewportPx + state.maxValue
+        val thumbHeightPx = (trackHeightPx * viewportPx / contentPx).coerceIn(with(density) { 30.dp.toPx() }, trackHeightPx)
+        val maxTravel = (trackHeightPx - thumbHeightPx).coerceAtLeast(0f)
+        val thumbOffset = if (state.maxValue == 0 || maxTravel == 0f) 0f
+            else maxTravel * state.value / state.maxValue
+        val dragState = rememberDraggableState { delta ->
+            if (maxTravel > 0f && state.maxValue > 0) state.dispatchRawDelta(delta * state.maxValue / maxTravel)
+        }
+        Box(Modifier.fillMaxSize().draggable(dragState, Orientation.Vertical)) {
+            Canvas(Modifier.fillMaxSize()) {
+                val centerX = size.width / 2f
+                drawLine(trackColor, Offset(centerX, 0f),
+                    Offset(centerX, size.height), 3.dp.toPx(), StrokeCap.Round)
+                drawLine(thumbColor,
+                    Offset(centerX, thumbOffset), Offset(centerX, thumbOffset + thumbHeightPx),
+                    5.dp.toPx(), StrokeCap.Round)
             }
         }
     }
@@ -2210,9 +2251,7 @@ internal fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Bool
                                         videoAttachmentPaths(measurementText).isNotEmpty() ||
                                         markdownImageDestinations(measurementText).isNotEmpty()
                                 }
-                                val thumbnailSize = if (sources.size == 1) 112.dp else 76.dp
-                                val galleryWidth = if (sources.isEmpty()) 0.dp else
-                                    thumbnailSize * sources.size + 8.dp * (sources.size - 1)
+                                val galleryWidth = if (sources.isEmpty()) 0.dp else minOf(240.dp, maxWidth * 0.78f)
                                 // Code controls need room even when the command itself is short.
                                 val codeWidth = if (blocks.code)
                                     180.dp * LocalDensity.current.fontScale else 0.dp
@@ -2223,7 +2262,7 @@ internal fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Bool
                                         if (displayText.isNotBlank()) ChatMarkdown(displayText, vm, base, ::openChatLink,
                                             excludedImages = sources.toSet(), textSize = 16.sp, lineSpacing = 1.65f,
                                             textColor = chatPalette.text)
-                                        if (sources.isNotEmpty()) ChatImageGallery(sources, vm, base, thumbnailSize = thumbnailSize)
+                                        if (sources.isNotEmpty()) ChatImageGallery(sources, vm, base)
                                     }
                                 }
                             }
@@ -2566,6 +2605,7 @@ private fun WorkspacePage(vm: MobileViewModel, thread: CodexThread, project: Str
         } else panels.SaveableStateProvider("panel:${thread.id}:$cwd:$tabId:${if (selectedTab == 0) path else ""}") {
             when (selectedTab) {
                 7 -> WorkspaceStartPage(onOpenTab = onSelectTab, onOpenAddress = onOpenAddress, modifier = Modifier.weight(1f))
+                8 -> WorkbookScreen(vm, Modifier.weight(1f))
                 0 -> {
                     val relativePath = if (path == cwd) "项目根目录" else path.removePrefix(cwd.trimEnd('/') + "/")
                     Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -2812,6 +2852,7 @@ private fun WorkspaceDocumentPreview(vm: MobileViewModel, threadId: String, proj
         catch (failure: Exception) { error = failure.message ?: "文件读取失败" }
     }
     var documentMenu by remember { mutableStateOf(false) }
+    val documentMenuHaze = rememberFrostedBackdropState(allowContentCapture = false)
     fun shareDocument() {
         val cached = file ?: return
         runCatching {
@@ -2833,34 +2874,13 @@ private fun WorkspaceDocumentPreview(vm: MobileViewModel, threadId: String, proj
             })
         }.onFailure { status = "无法打开：${it.message}" }
     }
-    Column(modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (isMarkdown || isHtml) TextButton({ raw = !raw }) { Text(if (raw) (if (isHtml) "网页预览" else "阅读模式") else "查看源码") }
+    Box(modifier.fillMaxSize()) {
+      Column(Modifier.fillMaxSize().frostedSource(documentMenuHaze)) {
+        if (isMarkdown || isHtml) Row(Modifier.fillMaxWidth().padding(start = 8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            TextButton({ raw = !raw }) { Text(if (raw) (if (isHtml) "网页预览" else "阅读模式") else "查看源码") }
             if (isHtml && !raw) TextButton({ attempt++ }, enabled = html != null) {
                 ActionLabel("refresh", "刷新网页", iconSize = 16.dp, fontSize = 12.sp)
-            }
-            Spacer(Modifier.weight(1f))
-            Box {
-                IconButton({ documentMenu = true }, Modifier.semantics { contentDescription = "阅读与文件选项" }) { LineIcon("more") }
-                DropdownMenu(documentMenu, { documentMenu = false }) {
-                    if (isText && (!isHtml || raw)) {
-                        DropdownMenuItem(text = { Text("缩小文字") }, enabled = textZoom > .75f,
-                            onClick = { textZoom = (textZoom - .25f).coerceAtLeast(.75f) })
-                        DropdownMenuItem(text = { Text("放大文字") }, enabled = textZoom < 2.5f,
-                            onClick = { textZoom = (textZoom + .25f).coerceAtMost(2.5f) })
-                        if (textZoom != 1f) DropdownMenuItem(text = { Text("恢复字号") }, onClick = { textZoom = 1f; documentMenu = false })
-                        DropdownMenuItem(text = { Text(if (wrapSourceLines) "关闭自动换行" else "开启自动换行") },
-                            onClick = { wrapSourceLines = !wrapSourceLines; documentMenu = false })
-                        HorizontalDivider()
-                    }
-                    DropdownMenuItem(text = { Text("保存到手机") }, leadingIcon = { LineIcon("download") }, enabled = file != null,
-                        onClick = { documentMenu = false; saveLauncher.launch(target.name) })
-                    DropdownMenuItem(text = { Text("分享文件") }, leadingIcon = { LineIcon("share") }, enabled = file != null,
-                        onClick = { documentMenu = false; shareDocument() })
-                    if (isAudio) DropdownMenuItem(text = { Text("用其他应用打开") }, leadingIcon = { LineIcon("link") }, enabled = file != null,
-                        onClick = { documentMenu = false; openDocument() })
-                    file?.let { cached -> DropdownMenuItem(text = { Text(formatVideoSize(cached.length())) }, enabled = false, onClick = {}) }
-                }
             }
         }
         if (status.isNotBlank()) Text(status, Modifier.padding(horizontal = 16.dp), fontSize = 12.sp,
@@ -2943,6 +2963,34 @@ private fun WorkspaceDocumentPreview(vm: MobileViewModel, threadId: String, proj
                 TextButton(onClick = ::openDocument) { ActionLabel("link", "用其他应用打开") }
             }
         }
+      }
+      Box(Modifier.align(Alignment.TopEnd).padding(top = 7.dp, end = 10.dp)
+          .size(40.dp).clip(CircleShape).border(1.dp, Color.White.copy(alpha = .62f), CircleShape)) {
+          FrostedBackdrop(documentMenuHaze, MaterialTheme.colorScheme.surface.copy(alpha = .70f), Modifier.matchParentSize())
+          IconButton({ documentMenu = true }, Modifier.fillMaxSize()
+              .semantics { contentDescription = "阅读与文件选项" }) {
+              LineIcon("more", Modifier.size(19.dp), MaterialTheme.colorScheme.onSurface)
+          }
+          DropdownMenu(documentMenu, { documentMenu = false }) {
+              if (isText && (!isHtml || raw)) {
+                  DropdownMenuItem(text = { Text("缩小文字") }, enabled = textZoom > .75f,
+                      onClick = { textZoom = (textZoom - .25f).coerceAtLeast(.75f) })
+                  DropdownMenuItem(text = { Text("放大文字") }, enabled = textZoom < 2.5f,
+                      onClick = { textZoom = (textZoom + .25f).coerceAtMost(2.5f) })
+                  if (textZoom != 1f) DropdownMenuItem(text = { Text("恢复字号") }, onClick = { textZoom = 1f; documentMenu = false })
+                  DropdownMenuItem(text = { Text(if (wrapSourceLines) "关闭自动换行" else "开启自动换行") },
+                      onClick = { wrapSourceLines = !wrapSourceLines; documentMenu = false })
+                  HorizontalDivider()
+              }
+              DropdownMenuItem(text = { Text("保存到手机") }, leadingIcon = { LineIcon("download") }, enabled = file != null,
+                  onClick = { documentMenu = false; saveLauncher.launch(target.name) })
+              DropdownMenuItem(text = { Text("分享文件") }, leadingIcon = { LineIcon("share") }, enabled = file != null,
+                  onClick = { documentMenu = false; shareDocument() })
+              if (isAudio) DropdownMenuItem(text = { Text("用其他应用打开") }, leadingIcon = { LineIcon("link") }, enabled = file != null,
+                  onClick = { documentMenu = false; openDocument() })
+              file?.let { cached -> DropdownMenuItem(text = { Text(formatVideoSize(cached.length())) }, enabled = false, onClick = {}) }
+          }
+      }
     }
 }
 
@@ -3503,17 +3551,38 @@ private fun AssistantMessage(line: ChatLine, vm: MobileViewModel, onOpenLink: (S
 }
 
 @Composable
-private fun ChatImageGallery(sources: List<String>, vm: MobileViewModel, baseDirectory: String,
-    thumbnailSize: androidx.compose.ui.unit.Dp = 76.dp) {
+private fun ChatImageGallery(sources: List<String>, vm: MobileViewModel, baseDirectory: String) {
     var selectedIndex by remember(sources) { mutableIntStateOf(-1) }
-    Row(
-        Modifier.horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        sources.forEachIndexed { index, source ->
-            key(index, source) {
-                ChatImageSource(source, vm, baseDirectory, compact = true, onClick = { selectedIndex = index },
-                    modifier = Modifier.size(thumbnailSize))
+    val inlinePager = rememberPagerState { sources.size }
+    val scope = rememberCoroutineScope()
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (sources.size > 1) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("图片", fontSize = 12.sp, fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("${inlinePager.currentPage + 1} / ${sources.size}", fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        HorizontalPager(state = inlinePager, modifier = Modifier.fillMaxWidth(),
+            pageSpacing = 8.dp) { page ->
+            ChatImageSource(sources[page], vm, baseDirectory, onClick = { selectedIndex = page })
+        }
+        if (sources.size > 1) Row(Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            sources.forEachIndexed { index, source ->
+                key("thumbnail-$index", source) {
+                    Box(Modifier.size(width = 58.dp, height = 64.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .then(if (inlinePager.currentPage == index)
+                            Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(10.dp))
+                        else Modifier)
+                        .clickable { scope.launch { inlinePager.animateScrollToPage(index) } }) {
+                        ChatImageSource(source, vm, baseDirectory, compact = true,
+                            modifier = Modifier.fillMaxSize().padding(if (inlinePager.currentPage == index) 2.dp else 0.dp))
+                    }
+                }
             }
         }
     }
@@ -4097,9 +4166,10 @@ private fun ChatMarkdown(markdown: String, vm: MobileViewModel, baseDirectory: S
         vm = vm, baseDirectory = baseDirectory, streaming = streaming)
     // Actual image nodes render in place. Only bare paths remain separate file attachments.
     val attachmentImages = remember(compacted, plainImagePaths, baseDirectory) { extraChatImageSources(compacted, plainImagePaths, baseDirectory) }
-    attachmentImages.filterNot { it in excludedImages }.forEach { path ->
-        key("plain-image-attachment:$path") {
-            ChatWorkspaceImageAttachment(path, vm, baseDirectory, onOpenLink)
+    val visibleAttachments = attachmentImages.filterNot { it in excludedImages }
+    if (visibleAttachments.isNotEmpty()) {
+        key("plain-image-attachments:${visibleAttachments.joinToString()}") {
+            ChatImageGallery(visibleAttachments, vm, baseDirectory)
         }
     }
     val htmlPages = remember(bounded, baseDirectory) { workspaceHtmlAttachments(bounded, baseDirectory) }

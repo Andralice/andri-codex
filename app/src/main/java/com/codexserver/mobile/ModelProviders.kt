@@ -2,10 +2,12 @@ package com.codexserver.mobile
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -33,7 +35,7 @@ internal fun ModelProvidersPage(vm: MobileViewModel, onDismiss: () -> Unit) {
         text = {
             Column(Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("添加兼容 OpenAI API 的供应商。密钥通过 SSH 发送并只保存在服务器；保存后服务器会等当前任务结束再重启。")
+                Text("添加兼容 OpenAI Responses API 的模型。添加后可在列表中单独切换或删除；密钥只保存在服务器。")
                 if (vm.modelProviders.isNotEmpty()) {
                     Text("已配置")
                     vm.modelProviders.forEach { provider ->
@@ -42,6 +44,7 @@ internal fun ModelProvidersPage(vm: MobileViewModel, onDismiss: () -> Unit) {
                         }
                     }
                 }
+                Text("添加模型")
                 OutlinedTextField(id, { id = it.take(40).lowercase() }, Modifier.fillMaxWidth(),
                     label = { Text("供应商标识") }, placeholder = { Text("my-provider") }, singleLine = true, shape = RoundedCornerShape(50), colors = settingsFieldColors(),
                     supportingText = { Text("仅限小写字母开头，可含数字、_ 和 -") })
@@ -65,19 +68,34 @@ internal fun ModelProvidersPage(vm: MobileViewModel, onDismiss: () -> Unit) {
                 vm.saveModelProvider(ModelProviderProfile(id.trim(), name.trim(), baseUrl.trim().trimEnd('/'), "responses", model.trim()), apiKey)
                 apiKey = ""
             }, enabled = vm.connected && !vm.modelProvidersBusy && id.isNotBlank() && name.isNotBlank() &&
-                baseUrl.isNotBlank() && model.isNotBlank() && apiKey.isNotBlank()) { Text("保存并切换") }
+                baseUrl.isNotBlank() && model.isNotBlank() && apiKey.isNotBlank()) { Text("添加模型") }
         }
     )
 }
 
 @Composable
 private fun RowProvider(provider: ModelProviderProfile, vm: MobileViewModel) {
+    var confirmDelete by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth()) {
         Text(provider.name)
         Text("${provider.model} · ${provider.id}")
-        TextButton(onClick = { vm.activateModelProvider(provider.id) }, enabled = !vm.modelProvidersBusy) {
-            Text("切换")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = { vm.activateModelProvider(provider.id) }, enabled = !vm.modelProvidersBusy) {
+                Text("切换")
+            }
+            TextButton(onClick = { confirmDelete = true }, enabled = !vm.modelProvidersBusy) {
+                Text("删除")
+            }
         }
     }
+    if (confirmDelete) AlertDialog(
+        onDismissRequest = { confirmDelete = false },
+        title = { Text("删除模型？") },
+        text = { Text("将从服务器删除 ${provider.name} 的配置和 API 密钥。") },
+        confirmButton = {
+            Button(onClick = { confirmDelete = false; vm.deleteModelProvider(provider.id) }) { Text("删除") }
+        },
+        dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("取消") } }
+    )
 }
 

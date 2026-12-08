@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh Andri member isolation state
+
+[Timer]
+OnBootSec=0
+OnUnitActiveSec=1min
+AccuracySec=15s
+Unit=andri-multiuser-provision.service
+
+[Install]
+WantedBy=timers.target
