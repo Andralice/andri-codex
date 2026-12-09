@@ -583,22 +583,9 @@ class MainActivity : ComponentActivity() {
                 }
                 val pendingWorkspaceOpen = vm.workspaceOpenRequests.firstOrNull { it.threadId != vm.activeId }
                 val pendingBrowserAction = vm.workspaceBrowserRequests.firstOrNull { it.threadId != vm.activeId }
-                if (pendingWorkspaceOpen != null || pendingBrowserAction != null) {
-                    val pendingThread = pendingWorkspaceOpen?.threadId ?: pendingBrowserAction!!.threadId
-                    val pendingTitle = vm.threads.firstOrNull { it.id == pendingThread }?.title?.ifBlank { null } ?: "另一个对话"
-                    MaterialTheme(colorScheme = if (destination == "chat") LightColors else AppColors) {
-                    AlertDialog(
-                        onDismissRequest = {},
-                        title = { Text("AI 正在请求工作区") },
-                        text = { Text("$pendingTitle 想在手机工作区${if (pendingBrowserAction != null) "检查或操作当前网页" else "打开页面"}。是否切换过去？") },
-                        confirmButton = { TextButton(onClick = { vm.openThread(pendingThread) }) { Text("查看对话") } },
-                        dismissButton = { TextButton(onClick = {
-                            pendingWorkspaceOpen?.let { vm.completeWorkspaceOpenRequest(it.id, false); vm.consumeWorkspaceOpenRequest(it.id) }
-                            pendingBrowserAction?.let { vm.resolveWorkspaceBrowserRequest(it.id,
-                                workspaceBrowserToolResult(false, "用户暂未切换到该对话，未执行浏览器操作。")) }
-                        }) { Text("忽略") } }
-                    )
-                    }
+                LaunchedEffect(pendingWorkspaceOpen?.id, pendingBrowserAction?.id) {
+                    val pendingThread = pendingWorkspaceOpen?.threadId ?: pendingBrowserAction?.threadId
+                    if (pendingThread != null && pendingThread != vm.activeId) vm.openThread(pendingThread)
                 }
                 if (settingsOpen || vm.historyDialog ||
                     (vm.updateDialog && vm.visibleRequestId == null && vm.connected)) SettingsHost(vm, settingsOpen,

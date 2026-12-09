@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.weight
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -19,7 +20,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -60,14 +60,7 @@ internal fun WorkbookScreen(vm: MobileViewModel, modifier: Modifier = Modifier) 
             workbookKinds.forEach { (kind, label) -> FilterChip(selected = filter == kind, onClick = { filter = kind }, label = { Text(label) }) }
         }
         vm.workbookError.takeIf { it.isNotBlank() }?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
-        if (vm.workbookBusy && vm.workbookItems.isEmpty()) Row(
-            Modifier.fillMaxWidth().padding(vertical = 12.dp),
-            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-            Text("正在加载工作簿", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
+        if (vm.workbookBusy && vm.workbookItems.isEmpty()) androidx.compose.material3.CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.75.dp)
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 20.dp)) {
             if (visible.isEmpty() && !vm.workbookBusy) item { Text("还没有内容，先留下一件小事。", Modifier.padding(vertical = 26.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
             items(visible, key = { it.id }) { item -> WorkbookItemCard(vm, item) }
@@ -105,7 +98,7 @@ private fun WorkbookItemCard(vm: MobileViewModel, item: WorkbookItem) {
                 }, enabled = !vm.workbookBusy) { Text("使用模板") }
                 TextButton(onClick = { vm.archiveWorkbookItem(item) }, enabled = !vm.workbookBusy) { Text("归档") }
             }
-            if (detail.isNotBlank()) Text(detail, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 4)
+            if (detail.isNotBlank()) Text(detail, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             val meta = listOf(item.kindLabel(), data.optString("wb-due").takeIf { it.isNotBlank() }, data.optString("wb-category").takeIf { it.isNotBlank() })
                 .filterNotNull().joinToString(" · ")
             Text(meta, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
