@@ -2,6 +2,7 @@ package com.codexserver.mobile
 
 import android.annotation.SuppressLint
 import android.graphics.Color
+import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -43,7 +44,8 @@ internal fun InlineChatPagePreview(target: WorkspacePreviewTarget, vm: MobileVie
     var html by remember(documentKey) { mutableStateOf(InlinePageDocumentCache.get(documentKey)) }
     var error by remember(target.source, threadId) { mutableStateOf(false) }
     var attempt by rememberSaveable(target.source, threadId) { mutableIntStateOf(0) }
-    var expanded by rememberSaveable(target.source, threadId) { mutableStateOf(false) }
+    var expanded by remember(target.source, threadId) { mutableStateOf(true) }
+    var fullPageHeightDp by remember(target.source, threadId) { mutableIntStateOf(320) }
     var staged by remember(target.source, threadId) { mutableStateOf(false) }
     LaunchedEffect(target.source, threadId, ready, attempt, vm.connected) {
         if (!ready) { html = null; InlinePageDocumentCache.remove(documentKey); return@LaunchedEffect }
@@ -74,7 +76,9 @@ internal fun InlineChatPagePreview(target: WorkspacePreviewTarget, vm: MobileVie
                 }, enabled = ready, modifier = Modifier.size(36.dp)) {
                     Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_material_refresh), contentDescription = "刷新内嵌页面")
                 }
-                TextButton({ expanded = !expanded }, enabled = html != null) { Text(if (expanded) "收起" else "展开") }
+                TextButton({ expanded = !expanded }, enabled = html != null) {
+                    Text(if (expanded) "收起" else "完整显示")
+                }
             }
             when {
                 !ready -> Text("页面正在生成…", Modifier.padding(16.dp), fontSize = 13.sp)
@@ -90,7 +94,9 @@ internal fun InlineChatPagePreview(target: WorkspacePreviewTarget, vm: MobileVie
                                 vm.updateDraft(threadId, inlineChatPageDraft(vm.drafts[threadId].orEmpty(), prompt))
                                 staged = true
                             }
-                        }, modifier = Modifier.fillMaxWidth().height(if (expanded) 560.dp else 320.dp), reloadToken = attempt)
+                        }, onContentHeight = { height -> fullPageHeightDp = height.coerceIn(320, 12_000) },
+                        modifier = Modifier.fillMaxWidth().height(if (expanded) fullPageHeightDp.dp else 320.dp),
+                        reloadToken = attempt)
                 }
             }
             if (staged) Text("已填入输入框，确认后发送", Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -102,11 +108,12 @@ internal fun InlineChatPagePreview(target: WorkspacePreviewTarget, vm: MobileVie
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun InlineChatPageWebView(document: String, target: WorkspacePreviewTarget, vm: MobileViewModel,
-    onOpenLink: (String) -> Unit, onPrompt: (String) -> Unit, modifier: Modifier, reloadToken: Int) {
+    onOpenLink: (String) -> Unit, onPrompt: (String) -> Unit, onContentHeight: (Int) -> Unit,
+    modifier: Modifier, reloadToken: Int) {
     BoxWithConstraints(modifier) {
         InlineChatPageReader(document, target,
             "${vm.authUser?.id}:${vm.host}:${vm.port}:${vm.username}",
-            { path -> vm.cacheWorkspaceFile(path, target.linkBase) }, onOpenLink, onPrompt,
+            { path -> vm.cacheWorkspaceFile(path, target.linkBase) }, onOpenLink, onPrompt, onContentHeight,
             constraints.maxWidth, constraints.maxHeight, reloadToken)
     }
 }
@@ -115,11 +122,13 @@ private fun InlineChatPageWebView(document: String, target: WorkspacePreviewTarg
 @Composable
 internal fun InlineChatPageReader(document: String, target: WorkspacePreviewTarget,
     accountScope: String, resourceFile: suspend (String) -> java.io.File,
-    onOpenLink: (String) -> Unit, onPrompt: (String) -> Unit, width: Int, height: Int, reloadToken: Int) {
+    onOpenLink: (String) -> Unit, onPrompt: (String) -> Unit, onContentHeight: (Int) -> Unit,
+    width: Int, height: Int, reloadToken: Int) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val currentOpenLink by rememberUpdatedState(onOpenLink)
     val currentPrompt by rememberUpdatedState(onPrompt)
+    val currentContentHeight by rememberUpdatedState(onContentHeight)
     val url = remember(target) { inlineChatPageUrl(target) }
     val scope = "inline:$accountScope:$url"
     val readerKey = remember(scope, document, width, reloadToken) { MarkdownFrameCache.key(scope, document, "$url:$reloadToken", width) }
@@ -148,6 +157,7 @@ internal fun InlineChatPageReader(document: String, target: WorkspacePreviewTarg
             // All resources go through the allowlist below; no native JavaScript bridge is exposed.
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView, url: String?) {
+                    view.evaluateJavascript(INLINE_PAGE_HEIGHT_OBSERVER, null)
                     view.postVisualStateCallback(0L, object : WebView.VisualStateCallback() {
                         override fun onComplete(requestId: Long) {
                             if (!reader.destroyed) {
@@ -198,7 +208,18 @@ internal fun InlineChatPageReader(document: String, target: WorkspacePreviewTarg
                     }.getOrElse { blocked() }
                 }
             }
-            webChromeClient = WebChromeClient()
+            webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(message: ConsoleMessage): Boolean {
+                    val prefix = "__ANDRI_INLINE_HEIGHT__:"
+                    if (message.message().startsWith(prefix)) {
+                        message.message().removePrefix(prefix).toIntOrNull()?.let { pixels ->
+                            reader.onEvent?.invoke(JSONObject().put("type", "height").put("value", pixels))
+                        }
+                        return true
+                    }
+                    return false
+                }
+            }
             loadUrl(url)
         }.also { reader.view = it }
     }
@@ -211,8 +232,16 @@ internal fun InlineChatPageReader(document: String, target: WorkspacePreviewTarg
                 }
                 "prompt" -> currentPrompt(event.optString("value"))
                 "link" -> currentOpenLink(event.optString("value"))
+                "height" -> {
+                    val pixels = event.optInt("value", 0).coerceIn(0, 1_000_000)
+                    // DOM scrollHeight is in CSS px, which maps to Compose dp with this viewport.
+                    if (pixels > 0) currentContentHeight(pixels)
+                }
             }
         }
+        // A page can finish loading before Compose installs this callback. Ask the
+        // document to report its current height again after the listener is ready.
+        view.evaluateJavascript("window.__andriReportPreviewHeightNow && window.__andriReportPreviewHeightNow()", null)
         if (reader.contentVisible) cached = null
     }
     LaunchedEffect(reader.contentVisible, frameKey) {
@@ -254,3 +283,25 @@ internal fun InlineChatPageReader(document: String, target: WorkspacePreviewTarg
         }
     }
 }
+
+private const val INLINE_PAGE_HEIGHT_OBSERVER = """
+(function(){
+  var last = 0;
+  function reportHeight() {
+    var d = document.documentElement, b = document.body;
+    if (!d || !b) return;
+    var h = Math.max(d.scrollHeight, d.offsetHeight, b.scrollHeight, b.offsetHeight);
+    if (h > 0 && Math.abs(h - last) > 2) {
+      last = h;
+      console.log('__ANDRI_INLINE_HEIGHT__:' + h);
+    }
+  }
+  window.__andriReportPreviewHeightNow = function() { last = 0; reportHeight(); };
+  try { new ResizeObserver(reportHeight).observe(document.documentElement); } catch (_) {}
+  try { new ResizeObserver(reportHeight).observe(document.body); } catch (_) {}
+  window.addEventListener('load', reportHeight, {once:true});
+  window.addEventListener('resize', reportHeight);
+  reportHeight();
+  window.setInterval(reportHeight, 500);
+})();
+"""
