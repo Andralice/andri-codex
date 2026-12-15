@@ -80,8 +80,6 @@ def save(params):
     secrets = _read(secrets_path, {})
     if any(p.get("id") == provider_id for p in profiles.get("providers", [])):
         raise ValueError("这个供应商标识已经存在，请使用新的标识。")
-    if any(p.get("model") == model for p in profiles.get("providers", [])):
-        raise ValueError("另一个供应商已使用这个模型名称，请改用唯一的模型名称。")
     row = {"id": provider_id, "name": name, "base_url": base_url,
            "wire_api": wire_api, "model": model}
     profiles["providers"].append(row)

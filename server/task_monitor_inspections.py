@@ -62,10 +62,17 @@ class InspectionSourceChanged(ValueError):
     pass
 
 
-def request(config, thread_id, focus, event_id=None, expected_source_turn=None):
+def request(config, thread_id, focus, event_id=None, expected_source_turn=None, watch_id=None):
     if not isinstance(thread_id, str) or not isinstance(focus, str) or not 1 <= len(focus.strip()) <= 4000:
         raise ValueError('Invalid inspection request')
+    if not watch_id and focus.strip().startswith('[watch:'):
+        raise ValueError('Reserved inspection key')
     runtime = Path(config['runtime'])
+    requested_focus = focus.strip()
+    # Watches must never collide with a normal inspection that used the same
+    # wording.  The legacy UNIQUE constraint is retained for old databases,
+    # so use a private storage key and keep the user-facing focus in payload.
+    storage_focus = ('[watch:' + watch_id + '] ' + requested_focus) if watch_id else requested_focus
     with sqlite3.connect(runtime / 'state.sqlite3') as db:
         db.row_factory = sqlite3.Row
         db.execute('BEGIN IMMEDIATE')
@@ -82,10 +89,34 @@ def request(config, thread_id, focus, event_id=None, expected_source_turn=None):
         source = turns[-1]['turn_id']
         if expected_source_turn is not None and source != expected_source_turn:
             raise InspectionSourceChanged('Source changed before inspection request')
-        previous = db.execute("SELECT id,state,source_turn FROM inspections WHERE thread_id=? AND (state IN ('pending','creating','starting','running') OR (source_turn=? AND focus=?)) ORDER BY created DESC LIMIT 1", (thread_id, source, focus.strip())).fetchone()
+        def attach(ident):
+            if watch_id:
+                db.execute("UPDATE watches SET state='checking',inspection=?,updated=? WHERE id=?", (ident,time.time(),watch_id))
+        if watch_id:
+            watch = db.execute("SELECT * FROM watches WHERE id=? AND state='waiting'", (watch_id,)).fetchone()
+            if not watch or (watch['target'],watch['target_turn'],watch['focus']) != (thread_id,source,requested_focus):
+                return {'requested': False}
+            from task_monitor_watches import allowed
+            first = db.execute('SELECT payload FROM contexts WHERE thread_id=?', (watch['source'],)).fetchone()
+            origin = json.loads(first[0]) if first else {}
+            turns = origin.get('history_excerpt', [])
+            if (not turns or turns[-1]['turn_id'] != watch['source_turn'] or turns[-1]['status'] != 'completed'
+                or not allowed(policy, watch['source'], origin)
+                or watch['source_cwd'] not in (None, origin['cwd']) or watch['target_cwd'] not in (None, payload['cwd'])):
+                raise InspectionSourceChanged('Prerequisite changed')
+            payload['watch_source'] = [watch['source'],watch['source_turn'],origin['cwd']]
+            if not policy.get('enabled', True):
+                return {'requested': False}
+        previous = db.execute("""SELECT id,state,source_turn,focus FROM inspections
+            WHERE thread_id=? AND json_extract(payload,'$.watch_id') IS ?
+            AND (state IN ('pending','creating','starting','running') OR (source_turn=? AND focus=?))
+            ORDER BY created DESC LIMIT 1""", (thread_id, watch_id, source, storage_focus)).fetchone()
         if previous:
+            if watch_id and previous['focus'] != storage_focus:
+                return {'requested': False}
             if previous['source_turn'] != source:
                 return {'requested': False, 'state': 'previous_source_cleanup_pending', 'message': '原任务已有新回合；旧检查正在撤回，请稍后重试，不能复用旧报告。'}
+            attach(previous['id'])
             if event_id:
                 db.execute('UPDATE inspections SET event_id=COALESCE(event_id,?) WHERE id=?', (event_id, previous['id']))
             return {'requested': True, 'inspection_id': previous['id'], 'state': previous['state'], 'deduplicated': True}
@@ -98,23 +129,28 @@ def request(config, thread_id, focus, event_id=None, expected_source_turn=None):
         history = db.execute('SELECT id,turn_id,phase,result,note FROM jobs WHERE thread_id=? ORDER BY created DESC LIMIT 8', (thread_id,)).fetchall()
         payload['prior_decisions'] = [dict(r) for r in history]
         payload['requested_by_user'] = event_id is None
-        if event_id is None:
+        if event_id is None and not watch_id:
             event = db.execute('SELECT id FROM jobs WHERE thread_id=? AND turn_id=?', (thread_id, source)).fetchone()
             event_id = event[0] if event else None
         payload['boundary'] = '最近最多32轮摘录；文件检查是当前工作区快照，可能包含并发改动，不能证明旧回合归属。'
+        if watch_id:
+            payload['watch_id'] = watch_id
+            payload['user_focus'] = requested_focus
         identity = uuid.uuid4().hex
         now = time.time()
         db.execute('INSERT INTO inspections(id,thread_id,source_turn,event_id,focus,payload,state,created,updated) VALUES(?,?,?,?,?,?,?,?,?)',
-                   (identity, thread_id, source, event_id, focus.strip(), json.dumps(payload, ensure_ascii=False), 'pending', now, now))
+                   (identity, thread_id, source, event_id, storage_focus, json.dumps(payload, ensure_ascii=False), 'pending', now, now))
+        attach(identity)
         return {'requested': True, 'inspection_id': identity, 'state': 'pending', 'deduplicated': False}
 
 
 def results(runtime, inspection_id=None):
     with sqlite3.connect(Path(runtime) / 'state.sqlite3') as db:
         db.row_factory = sqlite3.Row
-        query = 'SELECT id,thread_id,source_turn,event_id,focus,state,created,updated,report,note,observations FROM inspections'
+        query = 'SELECT id,thread_id,source_turn,event_id,focus,state,created,updated,report,note,observations,payload FROM inspections'
         rows = db.execute(query + (' WHERE id=?' if inspection_id else ' ORDER BY created DESC LIMIT 20'), (inspection_id,) if inspection_id else ()).fetchall()
-        return [{**{k: r[k] for k in ('id','thread_id','source_turn','event_id','focus','state','created','updated','note')},
+        return [{**{k: r[k] for k in ('id','thread_id','source_turn','event_id','state','created','updated','note')},
+                 'focus': json.loads(r['payload']).get('user_focus', r['focus']),
                  'report': json.loads(r['report']) if r['report'] else None,
                  'observations': json.loads(r['observations']),
                  'source_matches_last_scan': _matches_context(db, r['thread_id'], r['source_turn'])} for r in rows]
@@ -135,7 +171,39 @@ class Service:
         with sqlite3.connect(self.runtime / 'state.sqlite3') as db:
             db.execute('UPDATE inspections SET '+','.join(k+'=?' for k in fields)+' WHERE id=?', (*fields.values(), ident))
 
+    def valid_watch(self, r, payload):
+        from task_monitor_watches import allowed
+        from scheduled_tasks import _pages
+        policy = effective(self.config)
+        source, turn, cwd = payload['watch_source']
+        checks = [(source, turn, cwd, ('completed',)),
+                  (r['thread_id'], r['source_turn'], payload['cwd'], ('completed','failed','interrupted'))]
+        endpoints = list(dict.fromkeys([*policy['sockets'], policy['monitor_socket']]))
+        owners = {}
+        for endpoint in endpoints:
+            with self.connect(endpoint) as rpc:
+                loaded = set(_pages(rpc, 'thread/loaded/list'))
+            for tid in loaded.intersection((source, r['thread_id'])):
+                if tid in owners:
+                    raise RpcError('Ambiguous live ownership')
+                owners[tid] = endpoint
+        for tid, expected, project, statuses in checks:
+            if not allowed(policy, tid, {'cwd':project}):
+                return False
+            with self.connect(owners.get(tid, policy['monitor_socket'])) as rpc:
+                thread = rpc.call('thread/read', {'threadId':tid,'includeTurns':False})['thread']
+                turns = rpc.call('thread/turns/list', {'threadId':tid,'limit':1,
+                                 'sortDirection':'desc','itemsView':'full'})['data']
+            if not turns or thread['status']['type'] == 'active' or turns[0]['status'] == 'inProgress':
+                raise RpcError('Turn not settled')
+            if thread['cwd'] != project or turns[0]['id'] != expected or turns[0]['status'] not in statuses:
+                return False
+        return True
+
     def valid(self, r):
+        payload = json.loads(r['payload'])
+        if payload.get('watch_id'):
+            return self.valid_watch(r, payload)
         with sqlite3.connect(self.runtime / 'state.sqlite3') as db:
             c = db.execute('SELECT payload FROM contexts WHERE thread_id=?', (r['thread_id'],)).fetchone()
         if not c:return False
@@ -158,8 +226,13 @@ class Service:
         r = active or next(iter(rows), None)
         if not r:return
         try:
-            if r['state'] == 'pending' and not json.loads(r['payload']).get('requested_by_user') and not effective(self.config).get('enabled', True):
-                return
+            if r['state'] in ('creating', 'starting'):
+                # Never blindly repeat a possibly successful creation/start after lost ACK.
+                self.change(r['id'], state='unknown', note='dispatch_ack_unknown_no_retry');return
+            payload = json.loads(r['payload'])
+            if r['state'] == 'pending' and (payload.get('watch_id') or not payload.get('requested_by_user')):
+                if not effective(self.config).get('enabled', True):
+                    return
             if not self.valid(r):
                 self.change(r['id'], state='stale', note='source_changed_or_outside_scope')
                 if r['worker_thread'] and r['state'] == 'running':
@@ -167,9 +240,6 @@ class Service:
                         rpc.call('turn/interrupt', {'threadId': r['worker_thread'], 'turnId': r['worker_turn']})
                 return
             if r['state'] == 'pending':self.start(r);return
-            if r['state'] in ('creating', 'starting'):
-                # Never blindly repeat a possibly successful creation/start after lost ACK.
-                self.change(r['id'], state='unknown', note='dispatch_ack_unknown_no_retry');return
             with self.connect(r['endpoint']) as rpc:
                 page = rpc.call('thread/turns/list', {'threadId': r['worker_thread'], 'limit': 1, 'itemsView': 'full', 'sortDirection': 'desc'})
                 turn = next((t for t in page['data'] if t['id'] == r['worker_turn']), None)
@@ -190,6 +260,9 @@ class Service:
                 observed = json.loads(row(self.runtime, r['id'])['observations'])
                 if not any(o['tool'] in ('inspection_read', 'inspection_diff') for o in observed):
                     report['limitations'].append('未读取实际成果文件或差异；只核对了对话或目录，不能据此认定成果通过验收。')
+                    if payload.get('watch_id'):
+                        report['progress'] = 'uncertain'
+                        report['summary'] = '证据不足：未读取实际成果，无法确认验收结果。'
                 if not observed:
                     report['progress'] = 'uncertain'
                     report['limitations'].append('检查智能体没有调用证据工具。')
@@ -197,7 +270,8 @@ class Service:
                 # Workers retain history but stop occupying a loaded session.
                 rpc.call('thread/archive', {'threadId': r['worker_thread']})
         except (OSError, RpcError):
-            # Do not convert temporary observer loss into success or re-dispatch work.
+            if r['state'] == 'running' and time.time()-r['updated'] > 600:
+                self.change(r['id'], state='unknown', note='worker_unreachable_no_retry')
             return
         except (ValueError, TypeError, KeyError):
             self.change(r['id'], state='failed', note='inspection_dispatch_rejected' if r['state']=='pending' else 'invalid_inspection_report')
@@ -215,10 +289,19 @@ class Service:
                 '[mcp_servers.andri_inspection]\ncommand='+json.dumps(sys.executable)+'\nargs='+json.dumps(args)+'\nenabled=true\n'
                 'default_tools_approval_mode="approve"\nenabled_tools='+json.dumps(WORKER_TOOLS)+'\n')
         (directory/'config.toml').write_text(text);(directory/'config.toml').chmod(0o600)
-        from task_monitor_mcp import owner_endpoint
-        endpoint = owner_endpoint(self.config, self.connect)
-        self.change(r['id'], state='creating', endpoint=endpoint)
+        from task_monitor_mcp import owner_endpoint, ControlError
+        try:
+            endpoint = owner_endpoint(self.config, self.connect)
+        except ControlError as exc:
+            raise RpcError('Manager not available') from exc
         with self.connect(endpoint) as rpc:
+            # Pause/cancel and dispatch compete for exactly one pending row.
+            with sqlite3.connect(self.runtime / 'state.sqlite3') as db:
+                if not db.execute("""UPDATE inspections SET state='creating',endpoint=?,updated=?
+                    WHERE id=? AND state='pending' AND (json_extract(payload,'$.watch_id') IS NULL
+                    OR EXISTS (SELECT 1 FROM watches WHERE inspection=inspections.id AND state='checking'
+                    AND deadline>?))""", (endpoint,time.time(),r['id'],time.time())).rowcount:
+                    return
             created = rpc.call('thread/fork', {'threadId': self.config['monitor_thread'], 'attachToSource': True,
                 'excludeTurns': True, 'cwd': str(workspace), 'sandbox': 'read-only', 'approvalPolicy': 'never',
                 'developerInstructions': INSTRUCTIONS,
@@ -228,7 +311,7 @@ class Service:
             tid = created['thread']['id']
             self.change(r['id'], state='starting', worker_thread=tid)
             turn = rpc.call('turn/start', {'threadId': tid, 'input': [{'type': 'text', 'text':
-                '只读独立检查；检查编号：'+r['id']+'\n检查重点：'+r['focus']+'\n先读取 inspection_context，再按需核对实际成果。'}],
+                '只读独立检查；检查编号：'+r['id']+'\n检查重点：'+(json.loads(r['payload']).get('user_focus', r['focus']))+'\n先读取 inspection_context，再按需核对实际成果。'}],
                 'outputSchema': REPORT_SCHEMA})['turn']
             self.change(r['id'], state='running', worker_turn=turn['id'])
 
@@ -278,7 +361,7 @@ def inspect_tool(runtime, ident, name, args):
     allowed = {'inspection_context': set(), 'inspection_files': {'path'}, 'inspection_read': {'path','start_line','max_lines'}, 'inspection_diff': {'path'}}
     if name not in allowed or not isinstance(args, dict) or set(args)-allowed[name]:raise ValueError('Invalid arguments')
     if name == 'inspection_context':
-        value = {'focus': r['focus'], 'source_turn': r['source_turn'], 'context': payload}
+        value = {'focus': payload.get('user_focus', r['focus']), 'source_turn': r['source_turn'], 'context': payload}
         if payload.get('source_endpoint'):
             with Rpc(payload['source_endpoint']) as rpc:
                 turns = rpc.call('thread/turns/list', {'threadId':r['thread_id'], 'limit':8, 'sortDirection':'desc', 'itemsView':'full'})['data']

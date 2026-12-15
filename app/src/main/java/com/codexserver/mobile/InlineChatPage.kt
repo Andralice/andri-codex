@@ -47,7 +47,15 @@ internal fun inlineChatPageDraft(current: String, prompt: String): String =
 internal fun inlineChatPageDocument(html: String): String = """<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<style>:root{color-scheme:light}body{margin:0;padding:12px;box-sizing:border-box;font-family:system-ui,sans-serif}img,video,svg,canvas{max-width:100%}*,*::before,*::after{box-sizing:border-box}</style>
+<style>
+:root{color-scheme:light;width:100%;max-width:100%;overflow-x:auto}
+*,*::before,*::after{box-sizing:border-box}
+body{margin:0;padding:12px;width:100%;max-width:100%;min-width:0;overflow-wrap:anywhere;font-family:system-ui,sans-serif}
+body>*{max-width:100%!important;min-width:0!important}
+img,picture,video,svg,canvas{max-width:100%!important;height:auto}
+pre,table{display:block;max-width:100%!important;overflow-x:auto;overscroll-behavior-x:contain}
+pre{white-space:pre}
+</style>
 <script>
 window.sendPrompt = function(text) {
   if (typeof text !== 'string' || !text.trim() || text.length > $MAX_INLINE_PAGE_PROMPT) return;

@@ -47,6 +47,7 @@ internal fun SettingsHost(vm: MobileViewModel, homeOpen: Boolean, dismiss: () ->
                     page = name
                     if (name == "模型网络路线" && vm.connected) vm.changeModelRoute("status")
                     if (name == "模型供应商") vm.refreshModelProviders()
+                    if (name == "模型使用情况" && vm.connected) vm.refreshModelProviders()
                     if (name == "全局指令" && vm.globalInstructionsDocument == null) vm.loadGlobalInstructions()
                 }
             }

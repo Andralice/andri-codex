@@ -8,6 +8,7 @@ import sys
 import time
 
 from task_monitor_control import resolve
+from task_monitor_watches import manage
 from task_monitor_preferences import save, visible, validate, PreferenceConflict, PreferenceValidationError
 from task_monitor_rpc import Rpc, RpcError
 from task_monitor_questions import MARKER
@@ -19,6 +20,9 @@ def schema(properties=None, required=None):
 
 
 TOOLS = [
+    {"name": "monitor_watch", "description": "登记一次跟进：等 source 当前回合正常结束后只读检查 target。可查询、暂停、恢复或取消未派出的检查。",
+     "inputSchema": schema({"action": {"type":"string","enum":["create","list","pause","resume","cancel"]},
+                            **{k: {"type":"string"} for k in ("source","target","focus","id")}}, ["action"])},
     {"name": "monitor_show_preferences", "description": "读取当前持久偏好及版本；修改偏好前必须先读取。", "inputSchema": schema()},
     {"name": "monitor_update_preferences", "description": "仅按用户直接要求保存偏好，返回保存版本。后台审查事件不得调用。",
      "inputSchema": schema({"changes": {"type": "object"}, "expected_revision": {"type": "integer"},
@@ -144,6 +148,8 @@ def execute(runtime, name, arguments):
     shape = definition["inputSchema"]
     if set(arguments) - set(shape["properties"]) or set(shape["required"]) - set(arguments):
         raise ControlError("invalid_arguments")
+    if name == "monitor_watch":
+        return manage(config, arguments, direct_user_only)
     if name == "monitor_request_inspection":
         direct_user_only(config)
         return request_inspection(config, arguments["thread_id"], arguments["focus"])

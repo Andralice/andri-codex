@@ -19,7 +19,8 @@ from task_monitor_rpc import Rpc
 from thread_gateway import Gateway
 from check_task_monitor_mobile_preferences import completed, value
 
-stages={};tool_outputs=[];source_id=''
+stages={};tool_outputs=[];source_id=prerequisite=''
+started=threading.Event(); release=threading.Event()
 
 
 class Model(BaseHTTPRequestHandler):
@@ -32,7 +33,15 @@ class Model(BaseHTTPRequestHandler):
         for i in body.get('input',[]):
             if i.get('type') in ('function_call_output','custom_tool_call_output'):tool_outputs.append(i.get('output'))
         text='已完成全部 fixture 工作。'
-        if 'REQUEST_INSPECTION_FIXTURE' in prompt and stage==0:
+        if prompt=='WAIT_FOR_WATCH':
+            started.set()
+            release.wait(25)
+        elif prompt=='CREATE_WATCH':
+            args=dict(action='create',source=prerequisite,target=source_id,focus='核对 main.py 的实际成果和是否停滞')
+            if stage==0:
+                code=('const t=ALL_TOOLS.find(t=>t.name.endsWith("monitor_watch"));'
+                      'text(await tools[t.name]('+json.dumps(args)+'));')
+        elif 'REQUEST_INSPECTION_FIXTURE' in prompt and stage==0:
             code=('const t=ALL_TOOLS.find(t=>t.name.endsWith("monitor_request_inspection"));'
                   'if(!t)throw Error("Missing delegation tool");text(await tools[t.name]({thread_id:'+json.dumps(source_id)+',focus:"核对 main.py 的实际成果和是否停滞"}));')
         elif '检查编号：' in prompt:
@@ -43,6 +52,8 @@ class Model(BaseHTTPRequestHandler):
                 text=json.dumps({'summary':'实际文件 answer=42，代码有进展；无法证明需求全部验收。','findings':['当前文件与 HEAD 相比由0改为42'],
                     'progress':'progress','evidence':['已调用 inspection_read 和 inspection_diff 读取 main.py，当前为 answer = 42'],
                     'limitations':['本地假模型验证协议链路，不代表真实模型判断能力或手机真机验收。']},ensure_ascii=False)
+                if any('answer = 73' in str(i.get('output')) for i in body.get('input',[])):
+                    text=text.replace('42','73')
         elif '监控事件编号：' in prompt:
             event=prompt.split('监控事件编号：',1)[1].split('\n',1)[0]
             payload=json.loads(prompt.split(event+'\n\n',1)[1])
@@ -69,7 +80,7 @@ class Model(BaseHTTPRequestHandler):
 
 
 def main():
-    global source_id
+    global source_id, prerequisite
     checks={};processes=[];monitor=gateway=client=None;threads=[]
     tmp=tempfile.TemporaryDirectory(prefix='inspection-live-',dir=REPO/'codex');root=Path(tmp.name)
     report=REPO/'codex/task-monitor/inspection-check-result.json'
@@ -99,15 +110,15 @@ def main():
             def new(cwd):
                 response=rpc.call('thread/start',{'cwd':str(cwd),'model':'gpt-6-luna','modelProvider':'inspection_fixture','config':settings,'sandbox':'read-only','approvalPolicy':'never'})
                 assert response['modelProvider']=='inspection_fixture';threads.append((sockets['desktop'],response['thread']['id']));return response['thread']['id']
-            manager=new(monitor.chat_workspace);source_id=new(project);config['monitor_thread']=manager
-            config['thread_ids']=[source_id];monitor.base_config=dict(config);monitor.config=dict(config)
+            manager=new(monitor.chat_workspace);source_id=new(project);prerequisite=new(project);config['monitor_thread']=manager
+            config['thread_ids']=[source_id,prerequisite];monitor.base_config=dict(config);monitor.config=dict(config)
             (runtime/'config.json').write_text(json.dumps(config))
             for tid in (manager,source_id):
                 t=rpc.call('turn/start',{'threadId':tid,'input':[{'type':'text','text':'READY_INSPECTION_FIXTURE'}]})['turn']['id'];completed(rpc,tid,t)
             rpc.call('thread/archive',{'threadId':manager});rpc.call('thread/unarchive',{'threadId':manager})
         # Force the same manager through phone takeover, with desktop snapshot left unloaded.
         monitor.scan()
-        endpoint=root/'phone.sock';gateway=Gateway(endpoint,sockets);threading.Thread(target=gateway.serve_forever,daemon=True).start()
+        endpoint=root/'phone.sock';gateway=Gateway(endpoint,sockets,runtime);threading.Thread(target=gateway.serve_forever,daemon=True).start()
         client=Rpc(endpoint,initialize_params={'clientInfo':{'name':'codex-server-android','version':'fixture'},'capabilities':{'experimentalApi':True}})
         client.call('thread/resume',{'threadId':manager,'excludeTurns':True})
         turn=client.call('turn/start',{'threadId':manager,'input':[{'type':'text','text':'REQUEST_INSPECTION_FIXTURE 请独立检查刚才指定任务。'}]})['turn']['id'];completed(client,manager,turn)
@@ -140,6 +151,43 @@ def main():
         checks['worker_is_not_monitored_as_an_original_task']=True
         new=Monitor(config);assert results(runtime,ident)[0]['report']==done['report'];new.store.db.close()
         checks['report_survives_monitor_restart']=True
+        # Hold a real predecessor open while the phone registers a watch.
+        with Rpc(sockets['desktop']) as rpc:
+            before=rpc.call('turn/start',{'threadId':prerequisite,'input':[{'type':'text','text':'WAIT_FOR_WATCH'}]})['turn']['id']
+            assert started.wait(5)
+            monitor.scan()
+            create=client.call('turn/start',{'threadId':manager,'input':[{'type':'text','text':'CREATE_WATCH'}]})['turn']['id']
+            completed(client,manager,create)
+            monitor.scan()
+            watch=monitor.store.db.execute('SELECT * FROM watches').fetchone()
+            assert watch and watch['state']=='waiting' and len(results(runtime))==1, str(tool_outputs[-1])[:300]
+            checks['phone_watch_waits_for_real_predecessor']=True
+            (project/'main.py').write_text('answer = 73\n')
+            release.set()
+            completed(rpc,prerequisite,before)
+        monitor.scan()
+        fresh=results(runtime)[0]
+        assert fresh['id']!=ident and fresh['focus']==done['focus'] and fresh['state']=='pending',fresh
+        service.tick()
+        task=monitor.store.db.execute('SELECT * FROM inspections WHERE id=?',(fresh['id'],)).fetchone()
+        assert task['state']=='running',task['state']
+        threads.append((task['endpoint'],task['worker_thread']))
+        with Rpc(task['endpoint']) as rpc:
+            completed(rpc,task['worker_thread'],task['worker_turn'])
+        service.tick()
+        report_now=results(runtime,fresh['id'])[0]
+        assert report_now['state']=='completed' and '73' in report_now['report']['summary'],report_now
+        assert {'inspection_diff','inspection_read'} <= {o['tool'] for o in report_now['observations']}
+        checks['watch_rechecks_changed_file_instead_of_old_report']=True
+        monitor.scan()
+        monitor.report()
+        notices=client.call('andri/monitor/overview',{})['inbox']['notifications']
+        notice,=[n for n in notices if n['kind']=='watch']
+        assert '73' in notice['message'] and '验证边界' in notice['detail'] and 'main.py' in notice['detail']
+        with Rpc(sockets['desktop']) as rpc:
+            assert monitor.latest(rpc,source_id)['id']==done['source_turn']
+        checks['single_gateway_watch_notice_without_target_turn']=True
+        (project/'main.py').write_text('answer = 42\n')
         # Background reviewer -> inspector -> reviewer -> original task -> final review.
         with Rpc(sockets['desktop']) as rpc:
             source_turn=rpc.call('turn/start',{'threadId':source_id,'input':[{'type':'text','text':'BACKGROUND_INSPECTION_FIXTURE 请完成 main.py 的修复及验收。'}]})['turn']['id']
@@ -169,6 +217,7 @@ def main():
         checks['original_followup_result_is_reviewed_and_closed']=True
         print(json.dumps(checks,ensure_ascii=False,indent=2))
     finally:
+        release.set()
         if client:client.close()
         if gateway:gateway.shutdown();gateway.server_close()
         for endpoint,tid in threads:

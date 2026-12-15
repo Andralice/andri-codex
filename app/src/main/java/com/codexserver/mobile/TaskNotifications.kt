@@ -81,6 +81,9 @@ internal object TaskNotifications {
         })
     }
 
+    fun managerUpdate(context: Context, id: String, count: Int) =
+        show(context, id, "玖玖", "任务管家", "跟进有新结果", "有 $count 条更新，点击查看")
+
     private fun show(context: Context, threadId: String, threadTitle: String, project: String, title: String, detail: String): TaskNotificationResult {
         if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             return TaskNotificationResult(false, "permission", "POST_NOTIFICATIONS 未授权")

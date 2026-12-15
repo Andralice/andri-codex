@@ -1,12 +1,15 @@
 package com.codexserver.mobile
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -18,7 +21,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -32,18 +36,33 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONObject
+import java.time.LocalDate
 
 private val workbookKinds = listOf("all" to "全部", "task" to "待办", "daily" to "日记", "note" to "记录", "review" to "复盘", "template" to "模板")
+private val workbookCategoryOrder = mapOf(
+    "项目基础信息" to 0,
+    "项目总结" to 1,
+    "资源管理" to 2,
+    "流程与信息展示" to 3,
+    "动环专项" to 4
+)
 
 @Composable
 internal fun WorkbookScreen(vm: MobileViewModel, modifier: Modifier = Modifier) {
     var filter by rememberSaveable { mutableStateOf("all") }
     var showNew by rememberSaveable { mutableStateOf(false) }
-    val visible = vm.workbookItems.filter { filter == "all" || it.kind == filter }
+    val visible = vm.workbookItems
+        .filter { filter == "all" || it.kind == filter }
+        .sortedWith(compareBy<WorkbookItem> { if (it.kind == "task") 0 else 1 }
+            .thenBy { workbookCategoryOrder[it.data.optString("wb-category")] ?: Int.MAX_VALUE }
+            .thenBy { it.data.optInt("wb-order", Int.MAX_VALUE) }
+            .thenByDescending { it.updatedAt })
     androidx.compose.runtime.LaunchedEffect(Unit) { vm.refreshWorkbook() }
     Column(modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -59,18 +78,31 @@ internal fun WorkbookScreen(vm: MobileViewModel, modifier: Modifier = Modifier) 
             workbookKinds.forEach { (kind, label) -> FilterChip(selected = filter == kind, onClick = { filter = kind }, label = { Text(label) }) }
         }
         vm.workbookError.takeIf { it.isNotBlank() }?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
-        if (vm.workbookBusy && vm.workbookItems.isEmpty()) androidx.compose.material3.CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.75.dp)
-        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 20.dp)) {
-            if (visible.isEmpty() && !vm.workbookBusy) item { Text("还没有内容，先留下一件小事。", Modifier.padding(vertical = 26.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            items(visible, key = { it.id }) { item -> WorkbookItemCard(vm, item) }
+        if (vm.workbookBusy && vm.workbookItems.isEmpty()) {
+            Text("正在加载工作簿…", color = Color(0xFF929789), fontSize = 12.sp)
+        }
+        Surface(
+            Modifier.weight(1f).fillMaxWidth(),
+            shape = RoundedCornerShape(13.dp),
+            color = Color(0xFFFFFEFB),
+            border = BorderStroke(1.dp, Color(0xFFE9E6DD))
+        ) {
+            LazyColumn(contentPadding = PaddingValues(horizontal = 15.dp, vertical = 5.dp)) {
+                if (visible.isEmpty() && !vm.workbookBusy) item {
+                    Text("还没有内容，先留下一件小事。", Modifier.padding(vertical = 26.dp), color = Color(0xFF929789), fontSize = 13.sp)
+                }
+                items(visible, key = { it.id }) { item -> WorkbookItemRow(vm, item) }
+            }
         }
     }
     if (showNew) NewWorkbookItemDialog(vm, { showNew = false })
 }
 
 @Composable
-private fun WorkbookItemCard(vm: MobileViewModel, item: WorkbookItem) {
+private fun WorkbookItemRow(vm: MobileViewModel, item: WorkbookItem) {
     val data = item.data
+    val isTask = item.kind == "task"
+    val done = isTask && data.optString("wb-done") == "yes"
     val title = when (item.kind) {
         "task" -> data.optString("wb-label").ifBlank { "未命名待办" }
         "daily" -> "日记 · " + data.optString("title").ifBlank { "今天" }
@@ -79,29 +111,49 @@ private fun WorkbookItemCard(vm: MobileViewModel, item: WorkbookItem) {
         else -> data.optString("title").ifBlank { "模板" }
     }
     val detail = data.optString("text").ifBlank { data.optString("description") }
-    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(15.dp), color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
-        Column(Modifier.padding(horizontal = 13.dp, vertical = 11.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                Text(title, Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 2)
-                if (item.kind == "task") {
-                    val done = data.optString("wb-done") == "yes"
-                    TextButton(onClick = {
-                        val next = JSONObject(data.toString()).put("wb-done", if (done) "no" else "yes")
+    val category = data.optString("wb-category").ifBlank { item.kindLabel() }
+    Column {
+        Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            if (isTask) {
+                Checkbox(
+                    checked = done,
+                    onCheckedChange = { checked ->
+                        val next = JSONObject(data.toString())
+                            .put("wb-done", if (checked) "yes" else "no")
+                            .put("wb-completed", if (checked) LocalDate.now().toString() else "")
                         vm.updateWorkbookItem(item, next)
-                    }, enabled = !vm.workbookBusy) { Text(if (done) "已完成" else "完成") }
-                }
-                if (item.kind == "template") TextButton(onClick = {
-                    vm.createWorkbookItem("note", JSONObject().put("title", data.optString("title") + "（副本）")
-                        .put("text", data.optString("text")).put("wb-category", "随记"))
-                }, enabled = !vm.workbookBusy) { Text("使用模板") }
-                TextButton(onClick = { vm.archiveWorkbookItem(item) }, enabled = !vm.workbookBusy) { Text("归档") }
+                    },
+                    enabled = !vm.workbookBusy,
+                    colors = CheckboxDefaults.colors(
+                        checkedColor = Color(0xFF7E916B),
+                        uncheckedColor = Color(0xFF9DA391),
+                        checkmarkColor = Color.White
+                    )
+                )
+            } else {
+                Box(Modifier.size(48.dp))
             }
-            if (detail.isNotBlank()) Text(detail, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            val meta = listOf(item.kindLabel(), data.optString("wb-due").takeIf { it.isNotBlank() }, data.optString("wb-category").takeIf { it.isNotBlank() })
-                .filterNotNull().joinToString(" · ")
-            Text(meta, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    title,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (done) Color(0xFFA2A895) else Color(0xFF4D5646),
+                    textDecoration = if (done) TextDecoration.LineThrough else TextDecoration.None
+                )
+                if (detail.isNotBlank()) Text(detail, fontSize = 12.sp, color = Color(0xFF858B7D), lineHeight = 18.sp)
+                val meta = listOf(category, data.optString("wb-due").takeIf { it.isNotBlank() })
+                    .filterNotNull().joinToString(" · ")
+                Text(meta, fontSize = 10.sp, color = Color(0xFFA0A095))
+            }
+            if (item.kind == "template") TextButton(onClick = {
+                vm.createWorkbookItem("note", JSONObject().put("title", data.optString("title") + "（副本）")
+                    .put("text", data.optString("text")).put("wb-category", "随记"))
+            }, enabled = !vm.workbookBusy, contentPadding = PaddingValues(horizontal = 5.dp)) { Text("使用", fontSize = 11.sp) }
+            TextButton(onClick = { vm.archiveWorkbookItem(item) }, enabled = !vm.workbookBusy,
+                contentPadding = PaddingValues(horizontal = 5.dp)) { Text("归档", fontSize = 11.sp, color = Color(0xFF939B88)) }
         }
+        Box(Modifier.fillMaxWidth().padding(start = if (isTask) 48.dp else 0.dp).height(1.dp).background(Color(0xFFF0EEE8)))
     }
 }
 

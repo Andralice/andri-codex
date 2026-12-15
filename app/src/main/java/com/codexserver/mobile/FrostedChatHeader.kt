@@ -2,7 +2,6 @@ package com.codexserver.mobile
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Badge
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -23,7 +22,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -41,7 +39,7 @@ internal fun FrostedChatHeader(
     state: FrostedBackdropState,
     title: String,
     project: String,
-    onBack: () -> Unit,
+    onManager: () -> Unit,
     modifier: Modifier = Modifier,
     pendingApprovalCount: Int = 0,
     onOpenApprovals: () -> Unit = {},
@@ -107,9 +105,9 @@ internal fun FrostedChatHeader(
                 }
                 Box(Modifier.align(Alignment.CenterStart).padding(start = 10.dp).size(44.dp),
                     contentAlignment = Alignment.Center) {
-                    IconButton(onClick = onBack, modifier = Modifier.size(44.dp).chatPressFeedback()) {
-                        Icon(painterResource(R.drawable.ic_material_arrow_back), contentDescription = "返回对话列表",
-                            modifier = Modifier.size(20.dp), tint = secondary)
+                    IconButton(onClick = onManager, modifier = Modifier.size(44.dp).chatPressFeedback()
+                        .semantics { contentDescription = "打开玖玖" }) {
+                        LineIcon("manager", Modifier.size(20.dp), secondary)
                     }
                 }
                 // Only the decorative circle is clipped; the action and badge are siblings.

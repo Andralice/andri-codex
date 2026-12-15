@@ -691,6 +691,17 @@ private fun BrandMark(size: Int = 40) {
 }
 
 @Composable
+private fun ManagerAvatar(size: Int = 58) {
+    Box(Modifier.size(size.dp).background(Color(0xFFE9ECFF), RoundedCornerShape((size * .38f).dp)),
+        contentAlignment = Alignment.Center) {
+        Row(horizontalArrangement = Arrangement.spacedBy((size * .13f).dp)) {
+            Box(Modifier.size((size * .17f).dp).background(Color(0xFF171719), CircleShape))
+            Box(Modifier.size((size * .17f).dp).background(Color(0xFF171719), CircleShape))
+        }
+    }
+}
+
+@Composable
 internal fun LineIcon(name: String, modifier: Modifier = Modifier.size(20.dp), color: Color = LocalContentColor.current) {
     val resource = when (name) {
         "paperclip" -> R.drawable.ic_material_attach_file
@@ -1064,7 +1075,7 @@ private fun ConnectionField(label: String, value: String, change: (String) -> Un
 }
 
 @Composable
-private fun AppMenu(vm: MobileViewModel, thread: CodexThread? = null) {
+private fun AppMenu(vm: MobileViewModel, thread: CodexThread? = null, onCreateScheduledTask: () -> Unit = {}, onOpenManagerRecords: () -> Unit = {}) {
     var expanded by remember { mutableStateOf(false) }
     val openSettings = LocalOpenSettings.current
     var renameDialog by remember(thread?.id) { mutableStateOf(false) }
@@ -1080,6 +1091,12 @@ private fun AppMenu(vm: MobileViewModel, thread: CodexThread? = null) {
                 onClick = { expanded = false; vm.openPendingRequest() })
             if (thread != null) DropdownMenuItem(leadingIcon = { LineIcon("edit") }, text = { Text("修改对话名称") }, enabled = true,
                 onClick = { expanded = false; titleDraft = thread.title; renameDialog = true })
+            if (thread?.serverRole == "manager") DropdownMenuItem(leadingIcon = { LineIcon("plus") },
+                text = { Text("新建定时任务") }, enabled = vm.connected && !vm.scheduleBusy,
+                onClick = { expanded = false; onCreateScheduledTask() })
+            if (thread?.serverRole == "manager") DropdownMenuItem(leadingIcon = { LineIcon("history") },
+                text = { Text("查看跟进记录") }, enabled = vm.connected,
+                onClick = { expanded = false; onOpenManagerRecords() })
             DropdownMenuItem(leadingIcon = { LineIcon("refresh") }, text = { Text("刷新") }, enabled = vm.connected && !vm.operationPending("刷新对话", null), onClick = { expanded = false; vm.refresh() })
             DropdownMenuItem(leadingIcon = { LineIcon("settings") }, text = { Text("设置") }, onClick = { expanded = false; openSettings() })
             DropdownMenuItem(leadingIcon = { LineIcon("close", color = MaterialTheme.colorScheme.error) },
@@ -1751,7 +1768,7 @@ private fun ThreadSidebar(vm: MobileViewModel, activeId: String, onSelect: (Stri
                 Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     LineIcon("manager", Modifier.size(20.dp), MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("管家", fontSize = 14.sp)
+                    Text("玖玖", fontSize = 14.sp)
                 }
             }
             TextField(query, { query = it }, modifier = Modifier.fillMaxWidth().height(52.dp),
@@ -1931,6 +1948,10 @@ private fun Modifier.pageNavigationSwipe(enabled: Boolean = true,
 @Composable
 internal fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Boolean, openWorkspace: () -> Unit,
     onOpenWorkspaceLink: (String, String) -> Unit, addImage: () -> Unit, addFiles: () -> Unit) {
+    val manager = thread.serverRole == "manager"
+    LaunchedEffect(thread.id, manager, vm.connected, isActive) {
+        if (manager && vm.connected && isActive) vm.refreshManager()
+    }
     val context = androidx.compose.ui.platform.LocalContext.current
     val reducedMotion = rememberChatReducedMotion()
     val chatPalette = rememberMarkdownTheme()
@@ -2018,6 +2039,8 @@ internal fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Bool
     val videoAttachment = vm.videoAttachments[thread.id]
     val sharedFiles = vm.sharedFilesFor(thread.id)
     var executionSettings by rememberSaveable(thread.id) { mutableStateOf(false) }
+    var createScheduledTask by rememberSaveable(thread.id) { mutableStateOf(false) }
+    var managerRecords by rememberSaveable(thread.id) { mutableStateOf(false) }
     val references = vm.contextFor(thread.id)
     val mentionCursor = composerValue.selection.start.coerceIn(0, composerValue.text.length)
     val detectedMentionAt = if (composerValue.selection.collapsed) composerValue.text.lastIndexOf('@', (mentionCursor - 1).coerceAtLeast(0))
@@ -2170,6 +2193,24 @@ internal fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Bool
                 // reverseLayout places the first item at the physical bottom. Keep a real
                 // spacer here so the last message clears the floating composer.
                 item("chatBottom") { Spacer(Modifier.height(chatBottomInset(composerHeight.value, expanded).dp)) }
+                if (manager) item("manager-results") {
+                    val inbox = vm.managerOverview?.takeIf { it.threadId == thread.id }?.inbox
+                    val update = inbox?.notifications?.firstOrNull { it.kind == "watch" }
+                    if (update != null || (inbox?.questionsCount ?: 0) > 0) {
+                        Surface(onClick = { managerRecords = true }, shape = RoundedCornerShape(18.dp),
+                            color = chatPalette.userBubble, modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                if (update != null) {
+                                    Text("跟进结果 · " + update.title, fontSize = 12.sp, color = chatPalette.secondary)
+                                    Text(update.message, maxLines = 4, overflow = TextOverflow.Ellipsis, color = chatPalette.text)
+                                }
+                                Text(if ((inbox?.questionsCount ?: 0) > 0) "有 ${inbox?.questionsCount} 件事等你回答 ›" else "查看依据和记录 ›",
+                                    color = MaterialTheme.colorScheme.primary, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                    if (vm.scheduleError.isNotBlank()) ErrorText(vm.scheduleError)
+                }
                 item("chatNotices") {
                     ErrorText(vm.error)
                     if (queuedTasks.isNotEmpty()) Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
@@ -2238,13 +2279,13 @@ internal fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Bool
                                         videoAttachmentPaths(measurementText).isNotEmpty() ||
                                         markdownImageDestinations(measurementText).isNotEmpty()
                                 }
-                                val galleryWidth = if (sources.isEmpty()) 0.dp else minOf(240.dp, maxWidth * 0.78f)
+                                val galleryWidth = if (sources.isEmpty()) 0.dp else minOf(240.dp, maxWidth * 0.84f)
                                 // Code controls need room even when the command itself is short.
                                 val codeWidth = if (blocks.code)
                                     180.dp * LocalDensity.current.fontScale else 0.dp
-                                Surface(Modifier.widthIn(max = maxWidth * 0.78f).wrapContentWidth(Alignment.End)
-                                    .testTag("user-bubble:${line.id}"), color = chatPalette.userBubble,
-                                    shape = RoundedCornerShape(16.dp)) {
+                                Surface(Modifier.widthIn(max = maxWidth * 0.84f).wrapContentWidth(Alignment.End)
+                                    .testTag("user-bubble:${line.id}"), color = if (manager && !chatPalette.dark) Color(0xFFEAF4FF) else if (chatPalette.dark) chatPalette.userBubble else Color(0xFFF0EBE3),
+                                    shape = RoundedCornerShape(18.dp, 18.dp, 5.dp, 18.dp)) {
                                     UserBubbleContent(measurementText, maxOf(galleryWidth, codeWidth), cardContent) {
                                         if (displayText.isNotBlank()) ChatMarkdown(displayText, vm, base, ::openChatLink,
                                             excludedImages = sources.toSet(), textSize = 16.sp, lineSpacing = 1.65f,
@@ -2254,7 +2295,22 @@ internal fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Bool
                                 }
                             }
                             else -> {
-                                AssistantMessage(line, vm, ::openChatLink,
+                                if (thread.serverRole == "manager" && line.text.isNotBlank()) {
+                                    Surface(Modifier.fillMaxWidth(.86f), color = if (chatPalette.dark) chatPalette.userBubble else Color(0xFFF2F2F2), shape = RoundedCornerShape(20.dp)) {
+                                        Box(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                                        AssistantMessage(line, vm, ::openChatLink,
+                                            canCopy = assistantReplyCanCopy(line, activeTurnId, running))
+                                        }
+                                    }
+                                } else if (line.role == "assistant" && line.text.isNotBlank()) {
+                                    val shape = RoundedCornerShape(5.dp, 18.dp, 18.dp, 18.dp)
+                                    AssistantMessage(line, vm, ::openChatLink,
+                                        canCopy = assistantReplyCanCopy(line, activeTurnId, running),
+                                        bodyModifier = Modifier.fillMaxWidth(.96f)
+                                            .background(chatPalette.control, shape)
+                                            .border(1.dp, if (chatPalette.dark) chatPalette.rule else Color(0xFFE9E2D7), shape)
+                                            .padding(horizontal = 14.dp, vertical = 10.dp))
+                                } else AssistantMessage(line, vm, ::openChatLink,
                                     canCopy = assistantReplyCanCopy(line, activeTurnId, running))
                                 if (line.questions.isNotEmpty()) AsyncQuestionCard(vm, line,
                                     line.id == latestQuestionId && !latestQuestionAnswered)
@@ -2267,10 +2323,10 @@ internal fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Bool
                         enter = fadeIn(tween(220)) + expandVertically(tween(220)),
                         exit = fadeOut(tween(140)) + shrinkVertically(tween(180))) {
                         Column(Modifier.padding(top = 40.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                            BrandMark(44)
-                            Text("把想法，\r\n变成下一步。", fontSize = 30.sp, lineHeight = 42.sp, fontWeight = FontWeight.Medium,
+                            if (thread.serverRole == "manager") ManagerAvatar(58) else BrandMark(44)
+                            Text(if (thread.serverRole == "manager") "把事情，\r\n交给玖玖。" else "把想法，\r\n变成下一步。", fontSize = 30.sp, lineHeight = 42.sp, fontWeight = FontWeight.Medium,
                                 letterSpacing = (-0.8).sp, fontFamily = FontFamily.Serif)
-                            Text("写下你想完成的事。\r\nAndri 会在服务器上与你一起处理。", fontSize = 14.sp, lineHeight = 23.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(if (thread.serverRole == "manager") "告诉我想盯哪个任务、要核对什么。\r\n有结果或需要你决定时，我再回来告诉你。" else "写下你想完成的事。\r\nAndri 会在服务器上与你一起处理。", fontSize = 14.sp, lineHeight = 23.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }
@@ -2281,9 +2337,9 @@ internal fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Bool
             // The blur source is the LazyColumn above. The effect is its sibling,
             // never its descendant (Haze 1.0 rejects that hierarchy during drawing).
             FrostedChatHeader(
-                state = headerHazeState, title = thread.title,
-                project = vm.currentExecution.cwd.trimEnd('/').substringAfterLast('/').ifBlank { "/" },
-                onBack = { sidebarScope.launch { sidebarState.open() } },
+                state = headerHazeState, title = if (thread.serverRole == "manager") "玖玖" else thread.title,
+                project = if (thread.serverRole == "manager") "你的个人助理" else vm.currentExecution.cwd.trimEnd('/').substringAfterLast('/').ifBlank { "/" },
+                onManager = { vm.openManagerPage() },
                 pendingApprovalCount = requestsForDialog.size,
                 onOpenApprovals = {
                     requestsForDialog.firstOrNull()?.let { vm.openPendingRequest(it.get("id").toString()) }
@@ -2292,7 +2348,7 @@ internal fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Bool
                     // The decorative fade overlaps messages without adding a blank strip.
                     headerHeight = with(density) { it.height.toDp() } - ChatHeaderFadeHeight
                 }
-            ) { AppMenu(vm, thread) }
+            ) { AppMenu(vm, thread, onCreateScheduledTask = { createScheduledTask = true }, onOpenManagerRecords = { managerRecords = true }) }
             androidx.compose.animation.AnimatedVisibility(leftBottom || hasUnseenMessages,
                 modifier = Modifier.align(Alignment.BottomEnd).padding(end = 14.dp, bottom = composerHeight + 30.dp),
                 enter = fadeIn(tween(180, easing = ChatMotionEasing)), exit = fadeOut(tween(180, easing = ChatMotionEasing))) {
@@ -2447,7 +2503,7 @@ internal fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Bool
                                 cursorBrush = SolidColor(ChatPalette.secondary),
                                 visualTransformation = mentionTransformation,
                                 decorationBox = { field ->
-                                    if (draft.isEmpty()) Text("发消息…", color = ChatPalette.muted, fontSize = 15.sp, lineHeight = 24.sp, fontFamily = rememberChatBodyFamily())
+                                    if (draft.isEmpty()) Text(if (thread.serverRole == "manager") "向玖玖发消息" else "发消息…", color = ChatPalette.muted, fontSize = 15.sp, lineHeight = 24.sp, fontFamily = rememberChatBodyFamily())
                                     field()
                                 })
                             if (running) IconButton(vm::stop,
@@ -2486,6 +2542,11 @@ internal fun ChatScreen(vm: MobileViewModel, thread: CodexThread, isActive: Bool
 
     }
     if (executionSettings) ExecutionSettingsDialog(vm) { executionSettings = false }
+    if (createScheduledTask) CreateScheduledTaskDialog(vm) { createScheduledTask = false }
+    if (managerRecords) {
+        LaunchedEffect(Unit) { vm.refreshManager() }
+        ManagerRecordsDialog(vm) { managerRecords = false }
+    }
     pendingChatLink?.let { link ->
         AlertDialog(onDismissRequest = { pendingChatLink = null },
             title = { Text("打开外部链接？") },
@@ -3500,7 +3561,8 @@ private fun WorkspaceMediaThumbnail(entry: WorkspaceMedia, cached: File?) {
 }
 
 @Composable
-private fun AssistantMessage(line: ChatLine, vm: MobileViewModel, onOpenLink: (String) -> Unit, canCopy: Boolean) {
+private fun AssistantMessage(line: ChatLine, vm: MobileViewModel, onOpenLink: (String) -> Unit,
+    canCopy: Boolean, bodyModifier: Modifier = Modifier) {
     val context = androidx.compose.ui.platform.LocalContext.current
     // MarkdownReader already coalesces network deltas. Keep one authoritative text source
     // instead of replaying a second frame-by-frame animation through an asynchronous renderer.
@@ -3513,16 +3575,18 @@ private fun AssistantMessage(line: ChatLine, vm: MobileViewModel, onOpenLink: (S
     val sources = remember(line.images, answerText, base) {
         extraChatImageSources(answerText, line.images, base)
     }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (line.phase == "commentary") ProgressNarration {
-            if (answerText.isNotEmpty()) ChatMarkdown(answerText, vm, base, onOpenLink, excludedImages = sources.toSet(), selectable = canCopy,
-                streaming = line.streaming)
-            if (sources.isNotEmpty()) ChatImageGallery(sources, vm, base)
-        } else {
-            if (answerText.isNotEmpty()) ChatMarkdown(answerText, vm, base, onOpenLink, excludedImages = sources.toSet(), selectable = canCopy,
-                inlinePages = true, pagesReady = !line.streaming,
-                streaming = line.streaming)
-            if (sources.isNotEmpty()) ChatImageGallery(sources, vm, base)
+    Column {
+        Column(bodyModifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (line.phase == "commentary") ProgressNarration {
+                if (answerText.isNotEmpty()) ChatMarkdown(answerText, vm, base, onOpenLink, excludedImages = sources.toSet(), selectable = canCopy,
+                    streaming = line.streaming)
+                if (sources.isNotEmpty()) ChatImageGallery(sources, vm, base)
+            } else {
+                if (answerText.isNotEmpty()) ChatMarkdown(answerText, vm, base, onOpenLink, excludedImages = sources.toSet(), selectable = canCopy,
+                    inlinePages = true, pagesReady = !line.streaming,
+                    streaming = line.streaming)
+                if (sources.isNotEmpty()) ChatImageGallery(sources, vm, base)
+            }
         }
         if (canCopy && answerText.isNotBlank()) {
             IconButton(onClick = {
@@ -5120,157 +5184,75 @@ private fun RequestDialog(vm: MobileViewModel, request: JSONObject) {
 
 @Composable
 private fun ManagerScreen(vm: MobileViewModel) {
-    val overview = vm.managerOverview
-    var createSchedule by rememberSaveable { mutableStateOf(false) }
-    var filter by rememberSaveable { mutableStateOf("全部") }
-    var questionsExpanded by rememberSaveable { mutableStateOf(true) }
-    var notificationsExpanded by rememberSaveable { mutableStateOf(true) }
-    LaunchedEffect(vm.connected) {
-        if (vm.connected) vm.refreshManager()
-        while (vm.connected) {
-            kotlinx.coroutines.delay(20_000)
-            vm.refreshManager(automatic = true)
-        }
-    }
+    // Kept as a short offline fallback. Online entry opens the persistent assistant chat directly.
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(vm::closeManagerPage, Modifier.semantics { contentDescription = "返回对话" }) { LineIcon("back") }
-            Text("任务管家", Modifier.weight(1f), fontSize = 19.sp, fontWeight = FontWeight.Medium)
-            TextButton({ createSchedule = true }, enabled = vm.connected && !vm.scheduleBusy) {
-                ActionLabel("plus", "定时任务", fontSize = 12.sp)
-            }
-            IconButton({ vm.refreshManager() }, enabled = vm.connected && !vm.managerLoading,
-                modifier = Modifier.semantics { contentDescription = "刷新管家记录" }) {
-                if (vm.managerLoading) SmallProgress("正在刷新") else LineIcon("refresh")
-            }
-            TextButton(vm::openManagerChat, enabled = vm.connected && !overview?.threadId.isNullOrBlank()) {
-                ActionLabel("chat", "询问管家")
-            }
-        }
-        if (vm.managerError.isNotBlank()) Text(vm.managerError, Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-            color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
-        if (overview?.available != true) {
-            Column(Modifier.fillMaxWidth().padding(28.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                LineIcon("manager", Modifier.size(36.dp), MaterialTheme.colorScheme.primary)
-                Text(if (vm.managerLoading) "正在读取管家记录…" else overview?.message?.ifBlank { "连接后可查看管家的工作记录。" }
-                    ?: "连接后可查看管家的工作记录。", fontSize = 14.sp)
-            }
-        } else LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            item("manager-overview") {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        LineIcon("manager", Modifier.size(23.dp), MaterialTheme.colorScheme.primary)
-                        Text(when {
-                            !vm.connected -> "离线 · 显示上次读取的记录"
-                            overview.heartbeatAge > 120 -> "状态更新延迟"
-                            overview.enabled -> "正在关注服务器任务"
-                            else -> "自动监控已暂停"
-                        }, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        listOf("检查记录" to overview.recordCount, "已发起跟进" to overview.followupCount, "待处理" to overview.attentionCount).forEach { (label, count) ->
-                            Surface(Modifier.weight(1f), shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surface) {
-                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text(count.toString(), fontSize = 24.sp, fontWeight = FontWeight.Medium)
-                                    Text(label, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            }
+      Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(vm::closeManagerPage) { LineIcon("back") }
+        Text("玖玖", fontSize = 18.sp, fontWeight = FontWeight.Medium)
+      }
+      Column(Modifier.fillMaxSize().padding(28.dp), verticalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Spacer(Modifier.height(80.dp))
+        LineIcon("manager", Modifier.size(42.dp), MaterialTheme.colorScheme.primary)
+        Text(if (vm.managerLoading) "正在连接玖玖…" else "暂时无法打开玖玖", fontSize = 16.sp)
+        Text("请检查连接和管家配置，恢复后再试。",
+            fontSize = 13.sp, lineHeight = 21.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+        if (vm.managerLoading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+        if (vm.managerError.isNotBlank()) Text(vm.managerError, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+        TextButton(vm::openManagerPage) { Text("重试") }
+      }
+    }
+}
+
+@Composable
+private fun ManagerRecordsDialog(vm: MobileViewModel, onDismiss: () -> Unit) {
+    val overview = vm.managerOverview
+    val inbox = overview?.inbox
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxWidth().fillMaxHeight(.89f).padding(horizontal = 12.dp),
+            shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface) {
+            Column(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("跟进记录", Modifier.weight(1f), fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                    IconButton({ vm.refreshManager() }, enabled = vm.connected && !vm.managerLoading) { LineIcon("refresh") }
+                    IconButton(onDismiss) { LineIcon("close") }
+                }
+                if (vm.managerLoading && overview == null) SmallProgress("正在读取记录")
+                if (vm.managerError.isNotBlank()) Text(vm.managerError, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                if (overview?.available != true) {
+                    Text(overview?.message?.ifBlank { "当前连接尚未提供跟进记录。" } ?: "正在读取跟进记录…",
+                        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (inbox != null) {
+                        item("questions-title") { Text("待你回答 · ${inbox.questionsCount}", fontSize = 15.sp, fontWeight = FontWeight.Medium) }
+                        items(inbox.questions, key = { "question:${it.id}" }) { item -> ManagerInboxCard(vm, item, onDismiss) }
+                        if (inbox.questionsNextCursor.isNotBlank()) item("questions-more") {
+                            TextButton({ vm.refreshManager(loadMore = true, inboxSection = "questions") }, enabled = vm.connected && !vm.managerLoading) { Text("查看更多待回答事项") }
+                        }
+                        item("notices-title") { Text("通知 · ${inbox.notificationsCount}", fontSize = 15.sp, fontWeight = FontWeight.Medium) }
+                        items(inbox.notifications, key = { "notice:${it.id}" }) { item -> ManagerInboxCard(vm, item, onDismiss) }
+                        if (inbox.notificationsNextCursor.isNotBlank()) item("notices-more") {
+                            TextButton({ vm.refreshManager(loadMore = true, inboxSection = "notifications") }, enabled = vm.connected && !vm.managerLoading) { Text("查看更早通知") }
                         }
                     }
-                    Text("需要你回答的问题和管家通知集中在下方，你也可以随时询问管家。", fontSize = 12.sp,
-                        lineHeight = 19.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-            item("manager-schedules-heading") {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text("定时任务", fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                        Text("由项目服务按时提交到选定的持久会话。", fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    item("schedules-title") { Text("定时任务", fontSize = 15.sp, fontWeight = FontWeight.Medium) }
+                    if (vm.scheduleError.isNotBlank()) item("schedule-error") { Text(vm.scheduleError, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
+                    if (vm.scheduleError.isBlank() && vm.scheduledTasks.isEmpty()) item("schedule-empty") { Text("还没有定时任务。", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    items(vm.scheduledTasks, key = { "schedule:${it.id}" }) { task ->
+                        val title = vm.conversationThreads.firstOrNull { it.id == task.threadId }?.title ?: "会话 ${task.threadId.take(8)}"
+                        ManagerScheduledTaskCard(task, title, vm.scheduleBusy, vm::cancelScheduledTask)
                     }
-                    TextButton({ createSchedule = true }, enabled = vm.connected && !vm.scheduleBusy) {
-                        ActionLabel("plus", "新建", fontSize = 12.sp)
+                    item("history-title") { Text("工作记录 · ${overview.recordCount}", fontSize = 15.sp, fontWeight = FontWeight.Medium) }
+                    items(overview.entries, key = { "event:${it.id}" }) { event -> ManagerEventCard(vm, event, onDismiss) }
+                    if (overview.nextCursor.isNotBlank()) item("history-more") {
+                        TextButton({ vm.refreshManager(loadMore = true) }, enabled = vm.connected && !vm.managerLoading) { Text("查看更早记录") }
                     }
+                    item("scope-note") { Text("本轮检查结束不代表所有需求都已独立验收。", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 }
-            }
-            if (vm.scheduleError.isNotBlank()) item("schedule-error") {
-                Text(vm.scheduleError, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
-            }
-            if (vm.scheduledTasks.isEmpty()) item("schedule-empty") {
-                Text(if (vm.scheduleError.isBlank()) "还没有定时任务。" else "连接定时任务服务后可管理计划。",
-                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            items(vm.scheduledTasks, key = { "scheduled-task:${it.id}" }) { task ->
-                val threadTitle = vm.conversationThreads.firstOrNull { it.id == task.threadId }?.title
-                    ?: "会话 ${task.threadId.take(8)}"
-                ManagerScheduledTaskCard(task, threadTitle, vm.scheduleBusy, vm::cancelScheduledTask)
-            }
-            val inbox = overview.inbox
-            if (inbox == null) item("manager-inbox-unavailable") {
-                Text("当前服务器尚未提供提问与通知汇总，请先在管家对话中查看。", fontSize = 12.sp,
-                    lineHeight = 19.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else {
-                item("manager-questions-heading") {
-                    ManagerInboxHeading("待你回答", inbox.questionsCount, questionsExpanded) { questionsExpanded = !questionsExpanded }
-                }
-                if (questionsExpanded) {
-                    if (inbox.questions.isEmpty()) item("manager-questions-empty") {
-                        Text("目前没有待你回答的问题。", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    items(inbox.questions, key = { "manager-question:${it.id}" }) { item -> ManagerInboxCard(vm, item) }
-                    if (inbox.questionsNextCursor.isNotBlank()) item("manager-questions-more") {
-                        TextButton({ vm.refreshManager(loadMore = true, inboxSection = "questions") }, enabled = vm.connected && !vm.managerLoading) {
-                            Text("查看更多待回答事项", fontSize = 12.sp)
-                        }
-                    }
-                }
-                item("manager-notifications-heading") {
-                    ManagerInboxHeading("通知", inbox.notificationsCount, notificationsExpanded) { notificationsExpanded = !notificationsExpanded }
-                }
-                if (notificationsExpanded) {
-                    if (inbox.notifications.isEmpty()) item("manager-notifications-empty") {
-                        Text("目前没有需要通知的事项。", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    items(inbox.notifications, key = { "manager-notification:${it.id}" }) { item -> ManagerInboxCard(vm, item) }
-                    if (inbox.notificationsNextCursor.isNotBlank()) item("manager-notifications-more") {
-                        TextButton({ vm.refreshManager(loadMore = true, inboxSection = "notifications") }, enabled = vm.connected && !vm.managerLoading) {
-                            Text("查看更早通知", fontSize = 12.sp)
-                        }
-                    }
-                }
-            }
-            item("manager-history-heading") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("工作记录", fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("全部", "已跟进", "待处理").forEach { name ->
-                            FilterChip(selected = filter == name, onClick = { filter = name }, label = { Text(name, fontSize = 12.sp) })
-                        }
-                    }
-                }
-            }
-            val entries = overview.entries.filter { when (filter) {
-                "已跟进" -> it.phase == "followed_up"
-                "待处理" -> it.phase == "needs_attention"
-                else -> true
-            } }
-            items(entries, key = { "manager-event:${it.id}" }) { event -> ManagerEventCard(vm, event) }
-            if (entries.isEmpty()) item("manager-empty") {
-                Text(if (overview.entries.isEmpty()) "暂时没有工作记录。" else "当前已加载的记录中没有此类事项。",
-                    Modifier.padding(vertical = 20.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
-            }
-            if (overview.nextCursor.isNotBlank()) item("manager-more") {
-                TextButton({ vm.refreshManager(loadMore = true) }, enabled = vm.connected && !vm.managerLoading,
-                    modifier = Modifier.fillMaxWidth()) { Text(if (vm.managerLoading) "正在读取…" else "查看更早记录") }
-            }
-            item("manager-boundary") {
-                Text("“本轮已关闭”表示管家结束了这次检查，不代表所有需求都已独立验收。",
-                    Modifier.padding(bottom = 20.dp), fontSize = 11.sp, lineHeight = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
-    if (createSchedule) CreateScheduledTaskDialog(vm) { createSchedule = false }
 }
 
 @Composable
@@ -5383,7 +5365,7 @@ private fun ManagerInboxHeading(title: String, count: Int, expanded: Boolean, on
 }
 
 @Composable
-private fun ManagerInboxCard(vm: MobileViewModel, item: ManagerInboxItem) {
+private fun ManagerInboxCard(vm: MobileViewModel, item: ManagerInboxItem, onDismiss: () -> Unit) {
     val question = item.kind == "question"
     var expanded by rememberSaveable(item.id) { mutableStateOf(false) }
     Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(16.dp),
@@ -5393,6 +5375,7 @@ private fun ManagerInboxCard(vm: MobileViewModel, item: ManagerInboxItem) {
                 LineIcon(if (question || item.kind == "blocked") "info" else "manager", Modifier.size(17.dp), MaterialTheme.colorScheme.primary)
                 Text(when (item.kind) {
                     "question" -> "需要你的决定"
+                    "watch" -> if (item.status == "completed") "委托检查结果" else "委托未完成"
                     "blocked" -> "跟进受阻记录"
                     "inspection" -> when (item.status) { "completed" -> "独立检查已返回"; "stale" -> "独立检查已过期"; else -> "独立检查未完成" }
                     else -> "本轮跟进检查已结束"
@@ -5415,15 +5398,15 @@ private fun ManagerInboxCard(vm: MobileViewModel, item: ManagerInboxItem) {
                     Text(if (expanded) "收起详情" else "查看详情", fontSize = 12.sp)
                 }
                 Spacer(Modifier.weight(1f))
-                TextButton({ vm.openManagerTask(item.threadId, item.title) }) { Text("打开任务", fontSize = 12.sp) }
-                if (question) TextButton({ vm.openManagerQuestion(item) }, enabled = vm.connected) { Text("前往回答", fontSize = 12.sp) }
+                TextButton({ onDismiss(); vm.openManagerTask(item.threadId, item.title) }) { Text("打开任务", fontSize = 12.sp) }
+                if (question) TextButton({ onDismiss(); vm.openManagerQuestion(item) }, enabled = vm.connected) { Text("前往回答", fontSize = 12.sp) }
             }
         }
     }
 }
 
 @Composable
-private fun ManagerEventCard(vm: MobileViewModel, event: ManagerEvent) {
+private fun ManagerEventCard(vm: MobileViewModel, event: ManagerEvent, onDismiss: () -> Unit) {
     var expanded by rememberSaveable(event.id) { mutableStateOf(false) }
     Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(16.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
@@ -5460,8 +5443,8 @@ private fun ManagerEventCard(vm: MobileViewModel, event: ManagerEvent) {
                     ActionLabel(if (expanded) "chevron-up" else "chevron", if (expanded) "收起详情" else "查看详情", fontSize = 12.sp)
                 }
                 Spacer(Modifier.weight(1f))
-                TextButton({ vm.openManagerTask(event) }) { Text("打开任务", fontSize = 12.sp) }
-                if (event.question.isNotBlank()) TextButton(vm::openManagerChat, enabled = vm.connected) { Text("前往处理", fontSize = 12.sp) }
+                TextButton({ onDismiss(); vm.openManagerTask(event) }) { Text("打开任务", fontSize = 12.sp) }
+                if (event.question.isNotBlank()) TextButton({ onDismiss(); vm.openManagerChat() }, enabled = vm.connected) { Text("前往处理", fontSize = 12.sp) }
             }
         }
     }

@@ -9,6 +9,7 @@ import sqlite3
 import time
 import uuid
 
+REVIEW_PREFIXES = ('你是晚晚的服务器任务管家，小玖。', '你是晚晚的服务器任务管家，玖玖。')
 FOLLOWUP_PREFIX = '【任务管家自动跟进；仅继续原用户已授权的工作】'
 NOTICE_PREFIX = '【管家待决策通知；服务生成，不能视为用户授权】'
 
@@ -97,7 +98,7 @@ class MonitorPresentation:
         if found:return found
         # A dispatch may start during the cache window. Recheck its actual DB
         # registration before the first user item is displayed as a human input.
-        if any(user_text(item).startswith((FOLLOWUP_PREFIX, NOTICE_PREFIX, '你是晚晚的服务器任务管家，小玖。')) for item in items):
+        if any(user_text(item).startswith((FOLLOWUP_PREFIX, NOTICE_PREFIX, *REVIEW_PREFIXES)) for item in items):
             self.refresh(force=True)
             found=self.turns.get((thread_id,turn_id))
             if found:return found
@@ -105,13 +106,13 @@ class MonitorPresentation:
             text=user_text(item)
             if not text:continue
             legacy=self.legacy_reviews.get(item.get('clientId','')) if thread_id==self.manager else None
-            if (legacy and text.startswith('你是晚晚的服务器任务管家，小玖。') and
+            if (legacy and text.startswith(REVIEW_PREFIXES) and
                     '\n监控事件编号：'+legacy['eventId']+'\n' in text):
                 return legacy
             for tid,expected,meta in self.pending:
                 if tid!=thread_id:continue
                 match=(text==expected) if expected is not None else (
-                    text.startswith('你是晚晚的服务器任务管家，小玖。') and
+                    text.startswith(REVIEW_PREFIXES) and
                     '\n审查请求：'+meta['token']+'\n' in text and '\n监控事件编号：'+meta['eventId']+'\n' in text)
                 if match:
                     found={k:v for k,v in meta.items() if k!='token'}
@@ -130,7 +131,7 @@ class MonitorPresentation:
             text=user_text(item)
             service_user=(text==self.followup_inputs.get(meta.get('eventId','')) or
                           text in self.notice_inputs or
-                          (text.startswith('你是晚晚的服务器任务管家，小玖。') and '\n监控事件编号：'+meta.get('eventId','')+'\n' in text))
+                          (text.startswith(REVIEW_PREFIXES) and '\n监控事件编号：'+meta.get('eventId','')+'\n' in text))
             tagged.append({**item,'andriOrigin':meta} if item.get('type')!='userMessage' or service_user else item)
         return {**turn,'andriOrigin':meta,'items':tagged}
 
@@ -195,6 +196,18 @@ class MonitorPresentation:
                 '独立检查报告不等于完整验收；打开详情查看证据和限制。' AS detail,
                 '' AS delivery,i.state AS status FROM inspections i LEFT JOIN jobs j ON j.id=i.event_id
                 WHERE i.state IN ('completed','failed','stale','unknown')"""
+        if has_inspections and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watches'").fetchone():
+            notices_sql += " AND NOT EXISTS (SELECT 1 FROM watches w WHERE w.inspection=i.id)"
+            notices_sql += """ UNION ALL SELECT 'watch:'||w.id AS id,'' AS eventId,w.target AS threadId,w.title,
+                MAX(w.updated,COALESCE(i.updated,0)) AS created,'watch' AS kind,
+                CASE WHEN w.state='blocked' THEN w.message
+                     WHEN i.state='completed' THEN COALESCE(json_extract(i.report,'$.summary'),'检查已返回')
+                     WHEN i.state='unknown' THEN '检查回执不明，需要核实，未自动重派。'
+                     WHEN i.state='stale' THEN '检查已过期，不能代表当前进展。'
+                     ELSE '独立检查未能完成，暂时没有可靠结论。' END AS message,
+                w.focus AS detail,'' AS delivery,CASE WHEN i.state='unknown' THEN 'needs_verification' ELSE COALESCE(i.state,w.state) END AS status
+                FROM watches w LEFT JOIN inspections i ON i.id=w.inspection
+                WHERE w.state='blocked' OR i.state IN ('completed','failed','stale','unknown')"""
         result={}
         for name,query in [('questions',question_sql),('notifications',notices_sql)]:
             cursor=params.get(name+'Cursor')
@@ -203,8 +216,11 @@ class MonitorPresentation:
             rows=db.execute('SELECT * FROM ('+query+')'+where+' ORDER BY created DESC,id DESC LIMIT ?',(*args,limit+1)).fetchall()
             result[name]=[dict(r) for r in rows[:limit]]
             for item in result[name]:
-                if item['kind']=='inspection':
-                    inspection=db.execute('SELECT report,source_turn FROM inspections WHERE id=?',(item['id'].split(':',1)[1],)).fetchone()
+                if item['kind'] in ('inspection','watch') and item['status']!='blocked':
+                    ident=item['id'].split(':',1)[1]
+                    if item['kind']=='watch':
+                        ident=db.execute('SELECT inspection FROM watches WHERE id=?',(ident,)).fetchone()[0]
+                    inspection=db.execute('SELECT report,source_turn FROM inspections WHERE id=?',(ident,)).fetchone()
                     report=_json(inspection['report'],{}) or {}
                     detail=[item['detail']]
                     for key,label in [('findings','发现'),('evidence','依据'),('limitations','验证边界')]:
@@ -243,7 +259,7 @@ class MonitorPresentation:
                 inbox=self.inbox(db,params,has_inspections)
                 for r in rows[:limit]:
                     result=_json(r['result'],{}) or {};payload=_json(r['payload'],{}) or {};outcome=_json(r['outcome'],{}) or {}
-                    inspection=db.execute('SELECT id,state,report FROM inspections WHERE thread_id=? AND source_turn=? ORDER BY created DESC LIMIT 1',(r['thread_id'],r['turn_id'])).fetchone() if has_inspections else None
+                    inspection=db.execute('SELECT id,state,report FROM inspections WHERE thread_id=? AND source_turn=? AND json_extract(payload,"$.watch_id") IS NULL ORDER BY created DESC LIMIT 1',(r['thread_id'],r['turn_id'])).fetchone() if has_inspections else None
                     question=db.execute('SELECT state FROM questions WHERE event_id=?',(r['id'],)).fetchone()
                     entries.append({'id':r['id'],'threadId':r['thread_id'],'title':r['title'],'created':r['created'],'phase':r['phase'],
                         'action':result.get('action',''),'summary':result.get('summary',''),'followup':result.get('next_prompt',''),

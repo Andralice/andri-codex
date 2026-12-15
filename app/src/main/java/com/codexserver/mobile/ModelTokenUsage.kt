@@ -20,10 +20,21 @@ internal data class ModelTokenUsage(
     val outputTokens: Long = 0,
     val cachedInputTokens: Long = 0,
     val conversations: Int = 0,
+    val byModel: List<ModelTokenUsageByModel> = emptyList(),
+)
+
+internal data class ModelTokenUsageByModel(
+    val provider: String,
+    val model: String,
+    val totalTokens: Long,
+    val inputTokens: Long,
+    val outputTokens: Long,
+    val cachedInputTokens: Long,
+    val conversations: Int,
 )
 
 /** Reads the latest cumulative per-thread counters so duplicate notifications are harmless. */
-internal fun tokenUsageSnapshot(params: JSONObject): JSONObject? {
+internal fun tokenUsageSnapshot(params: JSONObject, model: String, provider: String): JSONObject? {
     val threadId = params.optString("threadId").trim()
     val usage = params.optJSONObject("tokenUsage") ?: return null
     if (threadId.isBlank()) return null
@@ -34,6 +45,8 @@ internal fun tokenUsageSnapshot(params: JSONObject): JSONObject? {
     if (input == 0L && output == 0L && total == 0L) return null
     return JSONObject()
         .put("threadId", threadId)
+        .put("provider", provider.ifBlank { "未知供应商" })
+        .put("model", model.ifBlank { "未知模型" })
         .put("totalTokens", total)
         .put("inputTokens", input)
         .put("outputTokens", output)
@@ -44,22 +57,40 @@ private fun JSONObject.long(vararg keys: String): Long = keys.firstNotNullOfOrNu
     if (!has(key) || isNull(key)) null else optLong(key, 0L).coerceAtLeast(0L)
 } ?: 0L
 
-internal fun aggregateTokenUsage(snapshots: JSONObject): ModelTokenUsage {
+internal data class ModelUsageIdentity(val model: String, val provider: String)
+
+internal fun aggregateTokenUsage(snapshots: JSONObject, identityForThread: (String) -> ModelUsageIdentity = { ModelUsageIdentity("未知模型", "未知供应商") }): ModelTokenUsage {
     var total = 0L
     var input = 0L
     var output = 0L
     var cached = 0L
     var conversations = 0
+    val byModel = linkedMapOf<String, LongArray>()
     val keys = snapshots.keys()
     while (keys.hasNext()) {
-        val row = snapshots.optJSONObject(keys.next()) ?: continue
+        val threadId = keys.next()
+        val row = snapshots.optJSONObject(threadId) ?: continue
+        val identity = identityForThread(threadId)
+        val model = row.optString("model").ifBlank { identity.model.ifBlank { "未知模型" } }
+        val provider = row.optString("provider").ifBlank { identity.provider.ifBlank { "未知供应商" } }
         total += row.optLong("totalTokens").coerceAtLeast(0L)
         input += row.optLong("inputTokens").coerceAtLeast(0L)
         output += row.optLong("outputTokens").coerceAtLeast(0L)
         cached += row.optLong("cachedInputTokens").coerceAtLeast(0L)
         conversations++
+        val values = byModel.getOrPut(provider + "\u0000" + model) { LongArray(5) }
+        values[0] += row.optLong("totalTokens").coerceAtLeast(0L)
+        values[1] += row.optLong("inputTokens").coerceAtLeast(0L)
+        values[2] += row.optLong("outputTokens").coerceAtLeast(0L)
+        values[3] += row.optLong("cachedInputTokens").coerceAtLeast(0L)
+        values[4]++
     }
-    return ModelTokenUsage(total, input, output, cached, conversations)
+    return ModelTokenUsage(total, input, output, cached, conversations,
+        byModel.map { (key, values) ->
+            val (provider, model) = key.split("\u0000", limit = 2)
+            ModelTokenUsageByModel(provider, model, values[0], values[1], values[2], values[3], values[4].toInt())
+        }
+            .sortedByDescending { it.totalTokens })
 }
 
 @Composable
@@ -79,8 +110,26 @@ internal fun ModelUsagePage(vm: MobileViewModel, onBack: () -> Unit) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+        if (usage.byModel.isNotEmpty()) {
+            SettingsCard {
+                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Text("按模型", fontSize = 17.sp, fontWeight = FontWeight.Medium)
+                    usage.byModel.forEach { row ->
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                val providerName = vm.modelProviders.firstOrNull { it.id == row.provider }?.name ?: row.provider
+                                Text("$providerName · ${row.model}", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                                Text(formatTokenCount(row.totalTokens), fontSize = 15.sp)
+                            }
+                            Text("输入 ${formatTokenCount(row.inputTokens)} · 输出 ${formatTokenCount(row.outputTokens)} · 缓存 ${formatTokenCount(row.cachedInputTokens)}",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
         SettingsCard {
-            Text("用量由 Codex 服务端通知，并按对话累计；同一对话的重复更新不会重复计数。成功请求返回的用量会自动计入。若请求失败且服务端没有返回用量，该次消耗无法统计。数据保存在本机，按登录账号和服务器配置隔离。", fontSize = 13.sp,
+            Text("用量由 Codex 服务端通知，并按对话累计；同一对话的重复更新不会重复计数。按模型和供应商分别统计，即使模型名称相同也会分开显示。成功请求返回的用量会自动计入。若请求失败且服务端没有返回用量，该次消耗无法统计。数据保存在本机，按登录账号和服务器配置隔离。", fontSize = 13.sp,
                 lineHeight = 19.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }

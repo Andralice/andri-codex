@@ -532,7 +532,10 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         val key = modelTokenUsagePreferenceKey() ?: return ModelTokenUsage()
         val snapshots = runCatching { JSONObject(settings.getString(key, "{}").orEmpty()) }
             .getOrDefault(JSONObject())
-        return aggregateTokenUsage(snapshots)
+        return aggregateTokenUsage(snapshots) { threadId ->
+            val thread = threads.firstOrNull { it.id == threadId }
+            ModelUsageIdentity(thread?.model.orEmpty().ifBlank { model }, thread?.modelProvider.orEmpty())
+        }
     }
 
     private fun modelTokenUsagePreferenceKey(): String? {
@@ -543,14 +546,28 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun recordModelTokenUsage(params: JSONObject) {
         val key = modelTokenUsagePreferenceKey() ?: return
-        val snapshot = tokenUsageSnapshot(params) ?: return
-        val threadId = snapshot.getString("threadId")
+        val threadId = params.text("threadId")
+        val thread = threads.firstOrNull { it.id == threadId }
+        val modelName = params.optString("model").ifBlank { thread?.model.orEmpty() }.ifBlank { model }
+        val providerId = params.optString("modelProvider").ifBlank { params.optString("model_provider") }
+            .ifBlank { thread?.modelProvider.orEmpty() }
+        val matchingProviders = modelProviders.filter { it.model == modelName }
+        val providerName = modelProviders.firstOrNull { it.id == providerId }?.name
+            ?: providerId.ifBlank { matchingProviders.singleOrNull()?.name.orEmpty() }
+        val snapshot = tokenUsageSnapshot(params, modelName, providerName) ?: return
+        val actualThreadId = snapshot.getString("threadId")
         val snapshots = runCatching { JSONObject(settings.getString(key, "{}").orEmpty()) }
             .getOrDefault(JSONObject())
-        val previous = snapshots.optJSONObject(threadId)
+        val previous = snapshots.optJSONObject(actualThreadId)
         if (previous != null && snapshot.optLong("totalTokens") < previous.optLong("totalTokens")) return
+        if (previous != null && snapshot.optString("model") == "未知模型") {
+            snapshot.put("model", previous.optString("model", "未知模型"))
+        }
+        if (previous != null && snapshot.optString("provider") == "未知供应商") {
+            snapshot.put("provider", previous.optString("provider", "未知供应商"))
+        }
         if (previous?.toString() == snapshot.toString()) return
-        snapshots.put(threadId, snapshot)
+        snapshots.put(actualThreadId, snapshot)
         settings.edit().putString(key, snapshots.toString()).apply()
         modelTokenUsageRevision++
     }
@@ -846,16 +863,24 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     internal var scheduleBusy by mutableStateOf(false)
         private set
     private var managerRequestGeneration = 0L
+    private var managerPoll: Job? = null
+    private var managerOpenRequested = false
     private var knownManagerThreadId = settings.getString("manager.threadId", "").orEmpty()
     internal val conversationThreads: List<CodexThread> get() = threads.filter {
         it.serverRole != "manager" && it.id != knownManagerThreadId
     }
-    internal fun openManagerPage() { managerPageVisible = true; refreshManager() }
-    internal fun closeManagerPage() { managerPageVisible = false }
+    internal fun openManagerPage() {
+        managerPageVisible = true
+        managerOpenRequested = true
+        openManagerChat()
+    }
+    internal fun closeManagerPage() { managerPageVisible = false; managerOpenRequested = false }
     internal fun openManagerChat() {
         val id = managerOverview?.threadId.orEmpty().ifBlank { knownManagerThreadId }
-        if (id.isBlank()) return
-        if (threads.none { it.id == id }) upsert(CodexThread(id, "任务管家", serverRole = "manager"))
+        if (id.isBlank()) { managerOpenRequested = true; refreshManager(); return }
+        managerOpenRequested = false
+        val current = threads.firstOrNull { it.id == id }
+        upsert(current?.copy(serverRole = "manager") ?: CodexThread(id, "玖玖", serverRole = "manager"))
         managerPageVisible = false
         openThread(id)
     }
@@ -898,12 +923,31 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 if (client !== connection || !connected || generation != managerRequestGeneration) return@launch
                 managerOverview = mergeManagerOverview(managerOverview, result,
                     if (loadMore) inboxSection.ifBlank { "records" } else if (automatic) "refresh" else "")
-                runCatching { connection.scheduledTasks() }
-                    .onSuccess { scheduledTasks = it; scheduleError = "" }
-                    .onFailure { scheduleError = "定时任务服务尚未启用或暂不可用。" }
+                if (!loadMore && result.available && result.threadId.isNotBlank()) {
+                    val updates = result.inbox?.notifications.orEmpty().filter { it.kind == "watch" }
+                    val key = "manager.watch." + result.threadId
+                    val seen = settings.getStringSet(key, emptySet()).orEmpty()
+                    val fresh = updates.filterNot { it.id in seen }
+                    if (fresh.isNotEmpty()) {
+                        val posted = (activeId == result.threadId && inForeground) ||
+                            TaskNotifications.managerUpdate(getApplication(), result.threadId, fresh.size).sent
+                        if (posted) settings.edit().putStringSet(key, updates.map { it.id }.toSet()).apply()
+                    }
+                }
                 if (result.threadId.isNotBlank()) {
                     knownManagerThreadId = result.threadId
                     settings.edit().putString("manager.threadId", result.threadId).apply()
+                    if (managerOpenRequested) openManagerChat()
+                }
+                if (managerOpenRequested && result.threadId.isBlank()) {
+                    managerOpenRequested = false
+                    managerPageVisible = true
+                }
+                if (!loadMore && (!automatic || activeId == result.threadId) && !scheduleBusy) {
+                    val plans = runCatching { connection.scheduledTasks() }
+                    if (client !== connection || !connected || generation != managerRequestGeneration || scheduleBusy) return@launch
+                    plans.onSuccess { scheduledTasks = it; scheduleError = "" }
+                        .onFailure { scheduleError = "定时任务服务尚未启用或暂不可用。" }
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -1250,6 +1294,10 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun clearAccountLocalState() {
+        managerOverview = null
+        knownManagerThreadId = ""
+        scheduledTasks = emptyList()
+        closeManagerPage()
         MarkdownFrameCache.clear()
         InlinePageDocumentCache.clear()
         disconnect()
@@ -1821,6 +1869,14 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
         val selectionGeneration = threadSelectionGeneration
         synchronizing = true
         refreshManager()
+        managerPoll?.cancel()
+        managerPoll = viewModelScope.launch {
+            while (connected && client === connection) {
+                delay(30_000)
+                if (connected && client === connection && managerOverview?.available == true)
+                    refreshManager(automatic = true)
+            }
+        }
         synchronizationJob = viewModelScope.launch {
             try {
                 // Conversation status drives the sidebar, so don't make it wait for
@@ -2014,6 +2070,10 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun disconnect() {
+        managerPoll?.cancel()
+        managerRequestGeneration++
+        managerLoading = false
+        closeManagerPage()
         ConnectionDiagnostics.event("user_disconnect", JSONObject().put("connected", connected).put("foreground", inForeground))
         runningConversationRecovery.remember(running.keys.toList())
         resetActions()
@@ -2277,7 +2337,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openThread(id: String) {
-        managerPageVisible = false
+        closeManagerPage()
         if (threadReads.isArchived(id)) return
         model = settings.getString("thread.$id.nextModel", null)
             ?: threads.firstOrNull { it.id == id }?.model?.takeIf { it.isNotBlank() } ?: model

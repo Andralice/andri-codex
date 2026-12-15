@@ -333,7 +333,7 @@ def main():
             rpc.call("thread/resume", {"threadId": supervisor, "excludeTurns": True})
             inventory = rpc.call("mcpServerStatus/list", {"threadId": supervisor,
                                  "serverName": "andri_monitor", "detail": "toolsAndAuthOnly", "limit": 10})
-            assert any(s.get("name") == "andri_monitor" and len(s.get("tools", {})) == 8
+            assert any(s.get("name") == "andri_monitor" and len(s.get("tools", {})) == 9
                        for s in inventory["data"]), "Plain resume lost manager tools"
             results["plain_client_resume_preserves_private_management_tools"] = True
 

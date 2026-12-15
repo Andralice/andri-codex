@@ -29,7 +29,8 @@ data class CodexThread(
     val id: String, val title: String, val model: String = "",
     val running: Boolean = false, val turnId: String = "", val cwd: String = "",
     val updatedAt: Long = 0L, val serverRole: String = "",
-    val titleIsFallback: Boolean = false
+    val titleIsFallback: Boolean = false,
+    val modelProvider: String = ""
 )
 data class CodexModel(val id: String, val reasoningEfforts: List<String>)
 data class ModelProviderProfile(val id: String, val name: String, val baseUrl: String,
@@ -147,11 +148,11 @@ internal fun parseThread(row: JSONObject, model: String = ""): CodexThread {
     return CodexThread(
         row.text("id"),
         title.ifBlank { "新对话" }.take(120),
-        model,
+        row.text("model").ifBlank { model },
         row.optJSONObject("status")?.text("type") == "active" || active != null,
         active?.text("id").orEmpty(), row.text("cwd"),
         threadTimestamp(row.opt("updatedAt") ?: row.opt("updated_at")), row.text("andriRole"),
-        titleIsFallback = name.isBlank()
+        titleIsFallback = name.isBlank(), modelProvider = row.text("modelProvider").ifBlank { row.text("model_provider") }
     )
 }
 

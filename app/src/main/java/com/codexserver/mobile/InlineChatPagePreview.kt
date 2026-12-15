@@ -44,8 +44,8 @@ internal fun InlineChatPagePreview(target: WorkspacePreviewTarget, vm: MobileVie
     var html by remember(documentKey) { mutableStateOf(InlinePageDocumentCache.get(documentKey)) }
     var error by remember(target.source, threadId) { mutableStateOf(false) }
     var attempt by rememberSaveable(target.source, threadId) { mutableIntStateOf(0) }
-    var expanded by remember(target.source, threadId) { mutableStateOf(true) }
-    var fullPageHeightDp by remember(target.source, threadId) { mutableIntStateOf(320) }
+    var expanded by rememberSaveable(target.source, threadId) { mutableStateOf(true) }
+    var fullPageHeightDp by rememberSaveable(target.source, threadId) { mutableIntStateOf(320) }
     var staged by remember(target.source, threadId) { mutableStateOf(false) }
     LaunchedEffect(target.source, threadId, ready, attempt, vm.connected) {
         if (!ready) { html = null; InlinePageDocumentCache.remove(documentKey); return@LaunchedEffect }
@@ -72,8 +72,9 @@ internal fun InlineChatPagePreview(target: WorkspacePreviewTarget, vm: MobileVie
                 IconButton({
                     InlinePageDocumentCache.remove(documentKey)
                     html = null
+                    fullPageHeightDp = 320
                     attempt++
-                }, enabled = ready, modifier = Modifier.size(36.dp)) {
+                }, enabled = ready, modifier = Modifier.size(44.dp)) {
                     Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_material_refresh), contentDescription = "刷新内嵌页面")
                 }
                 TextButton({ expanded = !expanded }, enabled = html != null) {
