@@ -1,0 +1,35 @@
+name: Andri branch checks
+on:
+  push:
+    branches:
+      - dot/andri-bridge
+      - dot/chat-execution-ui
+permissions:
+  contents: read
+jobs:
+  checks:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Server bridge checks
+        run: |
+          if [ -f codex/checks/test_dot_bridge.py ]; then
+            python3 -B -m unittest discover -s codex/checks -p 'test_dot_bridge*.py' -v
+          fi
+      - name: Install Android SDK components
+        run: sdkmanager 'platforms;android-35' 'build-tools;34.0.0'
+      - name: Verify Android compilation and focused regressions
+        run: |
+          if [ -f codex/checks/DotBridgePresentationCheck.kt ]; then
+            ./gradlew :app:testDebugUnitTest --tests '*DotBridgePresentationCheck' :app:assembleDebug --no-daemon --max-workers=2 --console=plain
+          else
+            ./gradlew :app:testDebugUnitTest --tests '*ToolStepPresentationCheck' --tests '*ExecutionRecordCheck' --tests '*ChatTurnPresentationCheck' :app:assembleDebug --no-daemon --max-workers=2 --console=plain
+          fi
