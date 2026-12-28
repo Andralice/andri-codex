@@ -32,6 +32,51 @@ class ToolStepPresentationCheck {
         assertEquals("已中断", toolGroupStatusLabel(listOf(reading.copy(status = "interrupted"))))
     }
 
+    @Test fun summaryDistinguishesReceivedStepsFromAnEstimateAndPreservesFailures() {
+        val items = listOf(
+            tool("ok", "completed"),
+            tool("exit", "completed").copy(text = "error\n退出码：2"),
+            tool("live", "inProgress").copy(stage = "cat README.md"),
+            tool("wait", "pending").copy(stage = "git status"),
+            tool("interrupted", "interrupted"),
+            tool("declined", "declined"),
+            tool("unknown", ""),
+            ChatLine("assistant", "解释", "narration"),
+        )
+        val summary = toolGroupSummary(items)
+        assertEquals(7, summary.total)
+        assertEquals(4, summary.finished)
+        assertEquals(1, summary.completed)
+        assertEquals(1, summary.failed)
+        assertEquals(1, summary.running)
+        assertEquals(1, summary.pending)
+        assertEquals(1, summary.interrupted)
+        assertEquals(1, summary.declined)
+        assertEquals(1, summary.unknown)
+        assertEquals("执行中", summary.state)
+        assertEquals("读取文件内容", summary.activeTitle)
+        assertEquals("completed", items[1].status)
+    }
+
+    @Test fun terminalAndUnknownStatesNeverPretendToBeSuccessful() {
+        assertEquals("有失败步骤", toolGroupSummary(listOf(tool("bad", "failed"))).state)
+        assertEquals("有拒绝步骤", toolGroupSummary(listOf(tool("no", "declined"))).state)
+        assertEquals("已中断", toolGroupSummary(listOf(tool("stop", "interrupted"))).state)
+        assertEquals("状态待同步", toolGroupSummary(listOf(tool("unknown", ""))).state)
+        assertEquals("状态待同步", toolGroupSummary(emptyList()).state)
+        assertEquals("步骤已完成", toolGroupSummary(listOf(tool("done", "completed"))).state)
+        assertEquals("有失败步骤", toolGroupStatusLabel(listOf(tool("bad", "failed"))))
+        assertEquals("待同步", toolStepStateLabel("unrecognized"))
+    }
+
+    @Test fun queuedStepIsNotClaimedToBeExecuting() {
+        val summary = toolGroupSummary(listOf(tool("wait", "pending").copy(stage = "git status")))
+        assertEquals(0, summary.finished)
+        assertEquals(0, summary.running)
+        assertEquals("等待执行", summary.state)
+        assertEquals("检查或更新 Git 仓库", summary.activeTitle)
+    }
+
     @Test fun failureFilterPreservesChronologicalOrderAndOriginalData() {
         val items = listOf(tool("ok", "completed"), tool("bad1", "failed"), tool("live", "inProgress"), tool("bad2", "failed"))
         assertEquals(items, displayedToolSteps(items, true, false))

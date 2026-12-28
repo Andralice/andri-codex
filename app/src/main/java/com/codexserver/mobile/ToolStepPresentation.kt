@@ -21,16 +21,70 @@ internal fun toolGroupProgress(items: List<ChatLine>): ToolGroupProgress {
     )
 }
 
+/** A snapshot of only the received tool calls, not a forecast of how much work remains. */
+internal data class ToolGroupSummary(
+    val total: Int,
+    val completed: Int,
+    val failed: Int,
+    val running: Int,
+    val pending: Int,
+    val interrupted: Int,
+    val declined: Int,
+    val unknown: Int,
+    val activeTitle: String?,
+) {
+    val finished: Int get() = completed + failed + interrupted + declined
+    val state: String get() = when {
+        running > 0 -> "执行中"
+        pending > 0 -> "等待执行"
+        failed > 0 -> "有失败步骤"
+        interrupted > 0 -> "已中断"
+        declined > 0 -> "有拒绝步骤"
+        unknown > 0 || total == 0 -> "状态待同步"
+        else -> "步骤已完成"
+    }
+}
+
+internal fun toolGroupSummary(items: List<ChatLine>): ToolGroupSummary {
+    val tools = items.filter(::isToolStep)
+    val counts = tools.groupingBy(::toolStepStatus).eachCount()
+    fun count(status: String) = counts[status] ?: 0
+    val active = tools.lastOrNull { it.status == "inProgress" }
+        ?: tools.lastOrNull { it.status == "pending" }
+    return ToolGroupSummary(
+        total = tools.size,
+        completed = count("completed"),
+        failed = count("failed"),
+        running = count("inProgress"),
+        pending = count("pending"),
+        interrupted = count("interrupted"),
+        declined = count("declined"),
+        unknown = tools.size - listOf("completed", "failed", "inProgress", "pending", "interrupted", "declined").sumOf(::count),
+        activeTitle = active?.let(::toolStepTitle),
+    )
+}
+
+internal fun toolStepStateLabel(status: String): String = when (status) {
+    "inProgress" -> "执行中"
+    "pending" -> "等待"
+    "completed" -> "完成"
+    "failed" -> "失败"
+    "interrupted" -> "中断"
+    "declined" -> "拒绝"
+    else -> "待同步"
+}
+
 /** Describe the active call, even while its group is folded. Queued calls do not
  * replace an actually running call; a later completed call is not current work. */
 internal fun toolGroupStatusLabel(items: List<ChatLine>): String {
-    val tools = items.filter(::isToolStep)
-    val active = tools.lastOrNull { it.status == "inProgress" }
-        ?: tools.lastOrNull { it.status == "pending" }
+    val summary = toolGroupSummary(items)
     return when {
-        active?.status == "pending" -> "等待执行：${toolStepTitle(active)}"
-        active != null -> toolStepTitle(active)
-        tools.any { it.status == "interrupted" } -> "已中断"
+        summary.running > 0 -> summary.activeTitle.orEmpty()
+        summary.pending > 0 -> "等待执行：${summary.activeTitle.orEmpty()}"
+        summary.failed > 0 -> "有失败步骤"
+        summary.interrupted > 0 -> "已中断"
+        summary.declined > 0 -> "有拒绝步骤"
+        summary.unknown > 0 || summary.total == 0 -> "状态待同步"
         else -> "已完成"
     }
 }

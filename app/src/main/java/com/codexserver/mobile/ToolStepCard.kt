@@ -40,45 +40,89 @@ private val StepEase = CubicBezierEasing(.2f, .8f, .2f, 1f)
 
 @Composable
 internal fun ToolStepGroup(line: ChatLine, firstNumber: Int = 1) {
-    val tools = remember(line.processItems, line) { line.processItems.ifEmpty { listOf(line) }.filter(::isToolStep) }
+    val tools = remember(line) { line.processItems.ifEmpty { listOf(line) }.filter(::isToolStep) }
     if (tools.isEmpty()) return
-    val progress = toolGroupProgress(tools)
+    val summary = remember(tools) { toolGroupSummary(tools) }
     var expanded by rememberSaveable(line.id) { mutableStateOf(false) }
     var failedOnly by rememberSaveable(line.id) { mutableStateOf(false) }
-    var expandedSteps by rememberSaveable(line.id) { mutableStateOf(mapOf<String, Boolean>()) }
+    // Save only the selected step identifiers, not tool content.
+    var expandedSteps by rememberSaveable(line.id) { mutableStateOf(arrayListOf<String>()) }
+    val effectiveFailedOnly = failedOnly && summary.failed > 0
     val reduced = LocalReduceMotion.current
-    Column(Modifier.fillMaxWidth().padding(start = 10.dp)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 30.dp)
-            .clickable { expanded = !expanded }.chatPressFeedback(.985f)
-            .padding(start = 24.dp, end = 5.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-            val state = toolGroupStatusLabel(tools)
-            Text("${progress.total} 个步骤 · $state", Modifier.weight(1f),
-                fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Normal,
-                fontSize = 12.sp, color = ChatPalette.secondary,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (progress.running) CircularProgressIndicator(
-                modifier = Modifier.padding(start = 6.dp, end = 3.dp).size(12.dp)
-                    .semantics { contentDescription = "步骤正在进行" },
-                color = ChatPalette.secondary, strokeWidth = 1.5.dp)
-            if (progress.failed > 0) Text("${progress.failed} 失败",
-                Modifier.clickable { failedOnly = !failedOnly; expanded = true }
-                    .semantics { contentDescription = if (failedOnly) "显示全部步骤" else "只看失败步骤" }
-                    .padding(horizontal = 5.dp, vertical = 7.dp),
-                fontSize = 12.sp, color = ChatPalette.failure)
-            Box(Modifier.size(32.dp).clickable { expanded = !expanded }
-                .semantics { contentDescription = if (expanded) "折叠工具步骤" else "展开工具步骤" },
-                contentAlignment = Alignment.Center) {
-                LineIcon(if (expanded) "chevron-up" else "chevron-down", Modifier.size(15.dp), ChatPalette.secondary)
+    val stateColor = when {
+        summary.running > 0 || summary.pending > 0 -> ChatPalette.text
+        summary.failed > 0 -> ChatPalette.failure
+        else -> ChatPalette.secondary
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(start = 10.dp),
+        color = ChatPalette.code,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(.65.dp, ChatPalette.rule.copy(alpha = .65f)),
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp)) {
+            Column(Modifier.fillMaxWidth().clickable {
+                expanded = !expanded
+                if (!expanded) failedOnly = false
+            }.chatPressFeedback(.985f).padding(vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    when {
+                        summary.running > 0 -> CircularProgressIndicator(
+                            Modifier.size(14.dp).semantics { contentDescription = "步骤正在进行" },
+                            color = stateColor, strokeWidth = 1.7.dp)
+                        summary.pending > 0 -> ProcessStatusIcon(line.id, "pending", 14.dp)
+                        summary.failed > 0 -> ProcessStatusIcon(line.id, "failed", 14.dp)
+                        summary.interrupted > 0 || summary.declined > 0 || summary.unknown > 0 ->
+                            ProcessStatusIcon(line.id, "interrupted", 14.dp)
+                        else -> ProcessStatusIcon(line.id, "completed", 14.dp)
+                    }
+                    Text("执行过程", Modifier.weight(1f), fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                        color = ChatPalette.text)
+                    Text(summary.state, fontSize = 11.5.sp, color = stateColor)
+                    LineIcon(if (expanded) "chevron-up" else "chevron-down", Modifier.size(15.dp)
+                        .semantics { contentDescription = if (expanded) "折叠工具步骤" else "展开工具步骤" },
+                        ChatPalette.secondary)
+                }
+                summary.activeTitle?.let { title ->
+                    Text(title, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium,
+                        color = ChatPalette.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                Text("已记录 ${summary.total} 项 · 已结束 ${summary.finished} 项", fontSize = 11.5.sp,
+                    color = ChatPalette.secondary)
             }
-        }
-        AnimatedVisibility(expanded,
-            enter = if (reduced) fadeIn(tween(80)) else expandVertically(tween(260, easing = StepEase)) + fadeIn(tween(180)),
-            exit = if (reduced) fadeOut(tween(80)) else shrinkVertically(tween(260, easing = StepEase)) + fadeOut(tween(180))) {
-            Column(Modifier.fillMaxWidth()) {
-                tools.forEachIndexed { index, item ->
-                    if (!failedOnly || toolStepStatus(item) == "failed") key(item.id) {
-                        ToolStepRow(item, firstNumber + index, expandedSteps[item.id] == true) {
-                            expandedSteps = expandedSteps + (item.id to (expandedSteps[item.id] != true))
+            // Failure/waiting counts remain visible even when the group is collapsed.
+            // Use an explicit filter label and an always-visible way back to all steps.
+            if (summary.running + summary.pending + summary.failed + summary.interrupted + summary.declined + summary.unknown > 0) {
+                val descriptions = buildList {
+                    if (summary.running > 0) add("${summary.running} 执行中")
+                    if (summary.pending > 0) add("${summary.pending} 等待")
+                    if (summary.interrupted > 0) add("${summary.interrupted} 中断")
+                    if (summary.declined > 0) add("${summary.declined} 拒绝")
+                    if (summary.unknown > 0) add("${summary.unknown} 待同步")
+                }
+                if (descriptions.isNotEmpty()) Text(descriptions.joinToString(" · "),
+                    fontSize = 11.sp, color = ChatPalette.secondary, modifier = Modifier.padding(bottom = 5.dp))
+                if (summary.failed > 0) {
+                    TextButton(onClick = {
+                        failedOnly = !effectiveFailedOnly
+                        expanded = true
+                    }, contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)) {
+                        Text(if (effectiveFailedOnly) "查看全部 ${summary.total} 项" else "查看失败 ${summary.failed} 项",
+                            fontSize = 12.sp, color = ChatPalette.failure)
+                    }
+                }
+            }
+            AnimatedVisibility(expanded,
+                enter = if (reduced) fadeIn(tween(80)) else expandVertically(tween(260, easing = StepEase)) + fadeIn(tween(180)),
+                exit = if (reduced) fadeOut(tween(80)) else shrinkVertically(tween(260, easing = StepEase)) + fadeOut(tween(180))) {
+                Column(Modifier.fillMaxWidth().padding(top = 3.dp, bottom = 2.dp)) {
+                    tools.forEachIndexed { index, item ->
+                        if (!effectiveFailedOnly || toolStepStatus(item) == "failed") key(item.id) {
+                            ToolStepRow(item, firstNumber + index, item.id in expandedSteps) {
+                                expandedSteps = ArrayList(if (item.id in expandedSteps)
+                                    expandedSteps.filterNot { it == item.id } else expandedSteps + item.id)
+                            }
                         }
                     }
                 }
@@ -109,7 +153,8 @@ internal fun ProgressNarration(content: @Composable () -> Unit) {
 
 @Composable
 private fun ToolStepRow(item: ChatLine, number: Int, expanded: Boolean, toggle: () -> Unit) {
-    val failed = toolStepStatus(item) == "failed"
+    val status = toolStepStatus(item)
+    val failed = status == "failed"
     val reduced = LocalReduceMotion.current
     val exit = toolStepExitCode(item)
     val turn by animateFloatAsState(if (expanded) 90f else 0f,
@@ -120,19 +165,17 @@ private fun ToolStepRow(item: ChatLine, number: Int, expanded: Boolean, toggle: 
         Row(Modifier.fillMaxWidth().heightIn(min = 38.dp).clickable(onClick = toggle).chatPressFeedback(.985f)
             .padding(vertical = 5.dp, horizontal = 1.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-            if (toolStepStatus(item) in setOf("inProgress", "pending")) {
-                Box(Modifier.size(8.dp).offset(x = 2.dp).semantics { contentDescription = "正在执行" }, contentAlignment = Alignment.Center) {
-                    ProcessTimelinePoint(toolStepStatus(item))
-                }
-            } else Canvas(Modifier.size(8.dp)) { drawCircle(if (failed) ChatPalette.failure else ChatPalette.rule) }
+            ProcessStatusIcon(item.id, if (status in setOf("inProgress", "pending", "completed", "failed", "interrupted", "declined")) status else "interrupted", 14.dp)
             Text(number.toString().padStart(2, '0'), fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp, color = if (failed) ChatPalette.failure else androidx.compose.ui.graphics.Color(0xFF668064))
-            Text(label, Modifier.weight(1f), fontFamily = FontFamily.SansSerif,
-                fontWeight = FontWeight.Medium, fontSize = 13.sp, lineHeight = 18.sp,
-                color = if (failed) ChatPalette.failure else ChatPalette.secondary,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (exit != null && failed) Text("退出码 $exit", fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp, color = ChatPalette.failure, maxLines = 1)
+                fontSize = 11.sp, color = if (failed) ChatPalette.failure else ChatPalette.secondary)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(label, fontFamily = FontFamily.SansSerif,
+                    fontWeight = FontWeight.Medium, fontSize = 13.sp, lineHeight = 18.sp,
+                    color = if (failed) ChatPalette.failure else ChatPalette.text,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(toolStepStateLabel(status) + if (exit != null && failed) " · 退出码 $exit" else "",
+                    fontSize = 11.sp, color = if (failed) ChatPalette.failure else ChatPalette.secondary)
+            }
             LineIcon("chevron", Modifier.padding(end = 5.dp).size(15.dp).graphicsLayer { rotationZ = turn }, ChatPalette.secondary)
         }
         AnimatedVisibility(expanded,
@@ -145,7 +188,7 @@ private fun ToolStepRow(item: ChatLine, number: Int, expanded: Boolean, toggle: 
 
 @Composable
 private fun ToolOutputPanel(item: ChatLine) {
-    val output = remember(item.text, item.stage) { toolStepOutput(item).ifBlank { executionRecordEmptyHint(item) } }
+    val output = remember(item.text, item.stage, item.status) { toolStepOutput(item).ifBlank { executionRecordEmptyHint(item) } }
     val command = item.stage.takeIf { item.toolType == "commandExecution" && it != "命令执行" }?.let(::unwrapToolShell)
     val copyText = remember(command, output) { listOfNotNull(command?.let { "$ $it" }, output).joinToString("\n\n") }
     val displayText = remember(command, output) {
