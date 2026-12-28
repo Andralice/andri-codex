@@ -87,6 +87,223 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     )
     fun shouldRemindUpdate(info: UpdateInfo): Boolean = updateReminders.shouldRemind(info.versionCode)
     fun markUpdateReminded(info: UpdateInfo) = updateReminders.markReminded(info.versionCode)
+    internal var dotBridgeGrants by mutableStateOf<List<DotBridgeGrant>>(emptyList())
+        private set
+    internal var activeDotBridgeGrant by mutableStateOf<DotBridgeGrant?>(null)
+        private set
+    internal var dotBridgeMessage by mutableStateOf("")
+        private set
+    internal var dotBridgeForeground by mutableStateOf(false)
+    internal var dotBridgeBusy by mutableStateOf(false)
+        private set
+    internal var dotBridgeNavigation by mutableStateOf<DotBridgeNavigation?>(null)
+        private set
+    private var dotBridgeNavigationCompletion: CompletableDeferred<Boolean>? = null
+
+    internal fun loadDotBridgeGrants() = dotBridgeSettingsOperation {
+        dotBridgeGrants = authApi.listDotBridgeGrants()
+    }
+
+    internal fun pairDotBridge(code: String) = dotBridgeSettingsOperation {
+        val profile = selectedProfileId
+        val account = authUser?.id
+        require(profile.isNotBlank() && code.matches(Regex("[a-f0-9]{64}")))
+        val grant = authApi.createDotBridgeGrant(profile, code)
+        if (account != authUser?.id || profile != selectedProfileId) {
+            authApi.revokeDotBridgeGrant(grant.id)
+            return@dotBridgeSettingsOperation
+        }
+        dotBridgeGrants = authApi.listDotBridgeGrants()
+        activeDotBridgeGrant = grant
+        dotBridgeMessage = "已启用此服务器的联动授权"
+    }
+
+    internal fun resumeDotBridge(grant: DotBridgeGrant) {
+        if (authUser?.isOwner == true && grant.profileId == selectedProfileId && grant in dotBridgeGrants) {
+            activeDotBridgeGrant = grant
+            dotBridgeMessage = "已启用此服务器的联动授权"
+        }
+    }
+
+    internal fun pauseDotBridge() {
+        activeDotBridgeGrant = null
+        dotBridgeNavigationCompletion?.complete(false)
+        dotBridgeNavigation = null
+        dotBridgeMessage = "已暂停手机处理联动请求"
+    }
+
+    internal fun revokeDotBridge(grant: DotBridgeGrant) = dotBridgeSettingsOperation {
+        if (activeDotBridgeGrant?.id == grant.id) pauseDotBridge()
+        authApi.revokeDotBridgeGrant(grant.id)
+        dotBridgeGrants = authApi.listDotBridgeGrants()
+        dotBridgeMessage = "授权已撤销"
+    }
+
+    private fun dotBridgeSettingsOperation(block: suspend () -> Unit) {
+        if (authUser?.isOwner != true || dotBridgeBusy) return
+        dotBridgeBusy = true
+        dotBridgeMessage = ""
+        viewModelScope.launch {
+            try { block() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { dotBridgeMessage = "联动接口暂不可用，请核对连接和服务端版本" }
+            finally { dotBridgeBusy = false }
+        }
+    }
+
+    private fun bridgeCurrent(grant: DotBridgeGrant): Boolean = authUser?.isOwner == true &&
+        connected && dotBridgeForeground && activeDotBridgeGrant?.id == grant.id && selectedProfileId == grant.profileId
+
+    // Called only while the Andri activity is foregrounded. Cancellation or a
+    // lost claim response never causes a command to be delivered twice.
+    internal suspend fun pollDotBridge(grant: DotBridgeGrant) {
+        while (bridgeCurrent(grant)) {
+            try {
+                val command = authApi.claimDotBridgeCommand(grant)
+                if (command != null && bridgeCurrent(grant)) {
+                    val outcome = try { handleDotBridgeCommand(grant, command) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { bridgeRejected("无法核对当前服务器的会话或页面") }
+                    if (bridgeCurrent(grant)) authApi.completeDotBridgeCommand(grant, command, outcome.state, outcome.result)
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (e is AuthHttpException && e.statusCode in setOf(401, 403)) {
+                    pauseDotBridge()
+                    dotBridgeMessage = "联动授权已失效，请重新授权"
+                    return
+                }
+                dotBridgeMessage = "联动暂时不可用；已领取的请求不自动重发"
+                delay(10_000)
+            }
+            delay(3_000)
+        }
+    }
+
+    internal fun finishDotBridgeNavigation(id: String, visible: Boolean) {
+        if (dotBridgeNavigation?.id != id) return
+        dotBridgeNavigationCompletion?.complete(visible)
+        dotBridgeNavigation = null
+    }
+
+    private suspend fun handleDotBridgeCommand(grant: DotBridgeGrant, command: JSONObject): DotBridgeResult {
+        if (!bridgeCurrent(grant)) return bridgeRejected("服务器连接已变化")
+        val expiresAt = command.optLong("expiresAt")
+        if (expiresAt <= System.currentTimeMillis() / 1000L) return bridgeRejected("联动请求已过期")
+        val params = command.optJSONObject("params") ?: return bridgeRejected("参数无效")
+        val threadId = params.optString("threadId")
+        val connection = client ?: return bridgeRejected("服务器未连接")
+        val action = command.optString("action")
+        // Read from the active SSH server rather than the UI cache to avoid
+        // leaking a just-disconnected profile's cached threads.
+        val snapshot = if (threadId.isNotBlank()) connection.readThread(threadId) else null
+        requireCurrent(connection)
+        if (!bridgeCurrent(grant) || expiresAt <= System.currentTimeMillis() / 1000L)
+            return bridgeRejected("服务器连接已变化或联动请求已过期")
+        val row = snapshot?.optJSONObject("thread")
+        val target = row?.let { parseThread(it, snapshot?.text("model").orEmpty()) }
+            ?.takeIf { it.id == threadId && it.serverRole != "manager" && it.id != knownManagerThreadId }
+        return when (action) {
+            "list_threads" -> {
+                val listed = connection.listThreads(firstPageOnly = true)
+                requireCurrent(connection)
+                if (!bridgeCurrent(grant)) return bridgeRejected("服务器连接已变化")
+                val rows = listed.filter { it.serverRole != "manager" && it.id != knownManagerThreadId }
+                    .map { thread -> JSONObject().put("id", thread.id).put("title", thread.title.take(100))
+                        .put("running", thread.running).put("turnId", thread.turnId) }
+                bridgeSuccess(JSONObject().put("profileId", grant.profileId)
+                    .put("observedAt", System.currentTimeMillis()).put("threads", JSONArray(rows))
+                    .put("firstPageOnly", true))
+            }
+            "read_thread" -> {
+                if (target == null || row == null) return bridgeRejected("当前服务器没有该会话")
+                val rows = parseMessages(row).filter { it.role in setOf("user", "assistant") && it.text.isNotBlank() }
+                    .takeLast(8).map { line -> JSONObject().put("role", line.role)
+                        .put("text", line.text.take(800)).put("truncated", line.text.length > 800)
+                        .put("turnId", line.turnId) }
+                bridgeSuccess(JSONObject().put("profileId", grant.profileId).put("threadId", threadId)
+                    .put("running", target.running).put("observedAt", System.currentTimeMillis())
+                    .put("messages", JSONArray(rows)).put("boundedSnapshot", true))
+            }
+            "send_message" -> {
+                if (target == null) return bridgeRejected("当前服务器没有该会话")
+                submitDotBridgeMessage(grant, target, params.optString("text"), expiresAt)
+            }
+            "open_page" -> {
+                val page = params.optString("page")
+                if (page !in setOf("chat", "workspace", "threads") ||
+                    (page != "threads" && target == null)) return bridgeRejected("页面或会话不在允许范围")
+                if (page == "threads") { closeManagerPage(); back() }
+                else {
+                    if (target != null) upsert(target)
+                    if (activeId != threadId) openThread(threadId)
+                }
+                val request = DotBridgeNavigation(command.getString("id"), page, threadId)
+                val completion = CompletableDeferred<Boolean>()
+                dotBridgeNavigationCompletion = completion
+                dotBridgeNavigation = request
+                try {
+                    val visible = kotlinx.coroutines.withTimeoutOrNull(10_000) { completion.await() }
+                    if (visible == true) bridgeSuccess(JSONObject().put("page", page).put("threadId", threadId))
+                    else bridgeUnknown("未确认页面已显示")
+                } finally {
+                    if (dotBridgeNavigationCompletion === completion) {
+                        dotBridgeNavigationCompletion = null
+                        dotBridgeNavigation = null
+                    }
+                }
+            }
+            else -> bridgeRejected("不支持的联动操作")
+        }
+    }
+
+    /** Submit a text-only turn without stealing or clearing the user's composer draft.
+     * Existing queue and approval settings remain authoritative. Never auto-retry. */
+    private suspend fun submitDotBridgeMessage(grant: DotBridgeGrant, thread: CodexThread, prompt: String, expiresAt: Long): DotBridgeResult {
+        val id = thread.id
+        if (!bridgeCurrent(grant) || thread.running || !canSendToThread(id) || prompt.isBlank() || prompt.toByteArray().size > 8192 ||
+            id in running || id in sending || id in queueSubmitting || queuedTasks[id].orEmpty().isNotEmpty() ||
+            requests.any { it.optJSONObject("params")?.text("threadId") == id }) {
+            return bridgeRejected("会话未就绪、正在执行或等待处理；请稍后核对后再提交")
+        }
+        val connection = client ?: return bridgeRejected("服务器未连接")
+        val serverQueue = connection.listQueuedSubmissions(id)
+        requireCurrent(connection)
+        if (!bridgeCurrent(grant) || expiresAt <= System.currentTimeMillis() / 1000L || serverQueue.isNotEmpty() || id in running || id in sending || id in queueSubmitting)
+            return bridgeRejected("已有执行或排队任务，请先核对")
+        val options = threadExecution[id] ?: savedExecution(id) ?: currentExecution
+        val selectedModel = settings.getString("thread.$id.nextModel", null) ?: thread.model.ifBlank { model }
+        sending += id
+        mobileTurnStartedDuringSend.remove(id)
+        startingComposers += id
+        val revision = threadReads.revision(id)
+        return try {
+            val turnId = connection.sendTurn(id, selectedModel, prompt, options = options)
+            requireCurrent(connection)
+            if (turnId.isBlank()) bridgeUnknown("服务器未返回回合编号，请先核实状态")
+            else {
+                executionApplied(id, options)
+                localEmptyThreads.remove(id)
+                settings.edit().remove("thread.$id.localEmpty").apply()
+                confirmStartedTurn(id, turnId, revision)
+                promoteThread(id)
+                TaskRecoveryScheduler.enqueue(getApplication(), id, options.cwd)
+                bridgeSuccess(JSONObject().put("threadId", id).put("turnId", turnId).put("accepted", true))
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) {
+            // A lost response is not a rejected turn. The bridge records unknown
+            // instead of issuing another potentially billable turn.
+            bridgeUnknown("请求结果待核实；不会自动重发")
+        } finally {
+            if (client === connection) {
+                sending.remove(id)
+                mobileTurnStartedDuringSend.remove(id)
+                startingComposers.remove(id)
+            }
+        }
+    }
+
     private val workspaceUiStates = mutableMapOf<String, MutableState<WorkspaceSessionState>>()
     private val workspaceTerminalStates = mutableStateMapOf<String, WorkspaceTerminalState>()
     private val workspaceControlJobs = mutableMapOf<String, Job>()
@@ -1294,6 +1511,8 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun clearAccountLocalState() {
+        pauseDotBridge()
+        dotBridgeGrants = emptyList()
         managerOverview = null
         knownManagerThreadId = ""
         scheduledTasks = emptyList()
@@ -1335,6 +1554,7 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
     fun selectServerProfile(profileId: String) {
         val profile = authProfiles.firstOrNull { it.id == profileId } ?: return
         if (selectedProfileId == profile.id && host == profile.host && port == profile.port.toString()) return
+        pauseDotBridge()
         if (connected || connecting) disconnect()
         selectedProfileId = profile.id
         host = profile.host
@@ -1448,6 +1668,8 @@ class MobileViewModel(application: Application) : AndroidViewModel(application) 
                 authApi.logout()
             } finally {
                 clearAccountLocalState()
+                pauseDotBridge()
+                dotBridgeGrants = emptyList()
                 authUser = null
                 authProfiles = emptyList()
                 selectedProfileId = ""

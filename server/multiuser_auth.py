@@ -30,6 +30,7 @@ import urllib.parse
 import uuid
 
 import workbook_store
+import dot_bridge
 
 
 MAX_BODY = 64 * 1024
@@ -340,6 +341,7 @@ class AuthStore:
                 );
             """)
             workbook_store.initialize(db)
+            dot_bridge.initialize(db)
         os.chmod(self.database, 0o600)
         for suffix in ("-wal", "-shm"):
             candidate = Path(str(self.database) + suffix)
@@ -506,8 +508,11 @@ class AuthStore:
         return {"id": row["user_id"], "username": row["username"], "role": row["role"]}, session_id
 
     def logout(self, session_id: str):
-        with self._connect() as db:
-            db.execute("UPDATE sessions SET revoked_at=? WHERE id=? AND revoked_at IS NULL", (_now(), session_id))
+        with self.lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = _now()
+            db.execute("UPDATE sessions SET revoked_at=? WHERE id=? AND revoked_at IS NULL", (now, session_id))
+            dot_bridge.revoke_session_records(db, session_id, now)
 
     def _token_response(self, session_id: str, access: str, refresh: str, user: dict) -> dict:
         return {"accessToken": session_id + "." + access,
@@ -600,9 +605,11 @@ class AuthStore:
     def delete_profile(self, user: dict, profile_id: str):
         if user["role"] not in {"owner", "member"}:
             raise AuthError(403, "forbidden", "账号无权删除服务器")
-        with self._connect() as db:
+        with self.lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             cursor = db.execute("DELETE FROM profiles WHERE id=? AND user_id=?", (profile_id, user["id"]))
             if cursor.rowcount and user["role"] == "owner":
+                dot_bridge.revoke_profile_records(db, user["id"], profile_id, _now())
                 db.execute("UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL AND user_id IN "
                            "(SELECT id FROM users WHERE role='member')", (_now(),))
         if cursor.rowcount == 0:
@@ -834,6 +841,31 @@ def create_handler(store: AuthStore):
                     raise AuthError(403, "forbidden", "仅所有者可以管理账号")
                 store.enable_user(match.group(1))
                 return self._success()
+            if path == "/v1/dot-bridge/grants":
+                user, session_id = self._auth()
+                if self.command == "POST":
+                    return self._json(201, {"ok": True, "grant": dot_bridge.create_grant(store, user, session_id, self._body())})
+                if self.command == "GET":
+                    return self._success({"grants": dot_bridge.list_grants(store, user, session_id)})
+            match = re.fullmatch(r"/v1/dot-bridge/grants/([a-f0-9]{32})", path)
+            if match and self.command == "DELETE":
+                user, session_id = self._auth()
+                dot_bridge.revoke_grant(store, user, session_id, match.group(1))
+                return self._success()
+            if path == "/v1/dot-bridge/device/claim" and self.command == "POST":
+                user, session_id = self._auth()
+                return self._success({"command": dot_bridge.claim(store, user, session_id, self._body())})
+            if path == "/v1/dot-bridge/device/complete" and self.command == "POST":
+                user, session_id = self._auth()
+                dot_bridge.complete(store, user, session_id, self._body())
+                return self._success()
+            if path == "/v1/dot-bridge/commands" and self.command == "POST":
+                token = _token_from_header(self.headers.get("Authorization", ""))
+                return self._json(202, {"ok": True, "command": dot_bridge.submit(store, token, self._body())})
+            match = re.fullmatch(r"/v1/dot-bridge/commands/([a-f0-9]{32})", path)
+            if match and self.command == "GET":
+                token = _token_from_header(self.headers.get("Authorization", ""))
+                return self._success({"command": dot_bridge.status(store, token, match.group(1))})
             if path == "/v1/workbook/items" and self.command == "GET":
                 user, _ = self._auth()
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
@@ -875,7 +907,7 @@ def create_handler(store: AuthStore):
         def _handle(self):
             try:
                 self._dispatch()
-            except AuthError as failure:
+            except (AuthError, dot_bridge.BridgeError) as failure:
                 self._error(failure)
             except (BrokenPipeError, ConnectionResetError):
                 pass

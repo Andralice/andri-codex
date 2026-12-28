@@ -178,6 +178,35 @@ internal class AuthApi(context: Context) {
             .getJSONObject("item").let(::workbookItemFrom)
     }
 
+    suspend fun createDotBridgeGrant(profileId: String, pairingCode: String): DotBridgeGrant = withContext(Dispatchers.IO) {
+        request("POST", "/v1/dot-bridge/grants", usableAccessToken(), JSONObject()
+            .put("profileId", profileId).put("tokenHash", pairingCode)
+            .put("scopes", JSONArray(listOf("read", "send", "navigate"))))
+            .getJSONObject("grant").let(::dotBridgeGrantFrom)
+    }
+
+    suspend fun listDotBridgeGrants(): List<DotBridgeGrant> = withContext(Dispatchers.IO) {
+        val rows = request("GET", "/v1/dot-bridge/grants", usableAccessToken()).optJSONArray("grants") ?: JSONArray()
+        (0 until rows.length()).mapNotNull { rows.optJSONObject(it)?.let(::dotBridgeGrantFrom) }
+    }
+
+    suspend fun revokeDotBridgeGrant(id: String) = withContext(Dispatchers.IO) {
+        request("DELETE", "/v1/dot-bridge/grants/${id.safePathSegment()}", usableAccessToken())
+    }
+
+    suspend fun claimDotBridgeCommand(grant: DotBridgeGrant): JSONObject? = withContext(Dispatchers.IO) {
+        request("POST", "/v1/dot-bridge/device/claim", usableAccessToken(), JSONObject()
+            .put("grantId", grant.id).put("profileId", grant.profileId)).optJSONObject("command")
+    }
+
+    suspend fun completeDotBridgeCommand(grant: DotBridgeGrant, command: JSONObject, state: String, result: JSONObject) =
+        withContext(Dispatchers.IO) {
+            request("POST", "/v1/dot-bridge/device/complete", usableAccessToken(), JSONObject()
+                .put("grantId", grant.id).put("profileId", grant.profileId)
+                .put("id", command.getString("id")).put("claimNonce", command.getString("claimNonce"))
+                .put("state", state).put("result", result))
+        }
+
     fun accessToken(): String = secrets.get("accessToken")
 
     private suspend fun usableAccessToken(): String {

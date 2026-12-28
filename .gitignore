@@ -15,6 +15,7 @@ local.properties
 /codex/*
 !/codex/checks/
 !/codex/run-checks.ps1
+!/codex/dot_bridge_client.py
 !/codex/publish-update.ps1
 !/codex/build-release.sh
 !/codex/publish-server-update.sh

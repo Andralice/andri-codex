@@ -445,6 +445,26 @@ class MainActivity : ComponentActivity() {
                     workspacePage -> "workspace"
                     else -> "chat"
                 }
+                val bridgeGrant = vm.activeDotBridgeGrant
+                LaunchedEffect(bridgeGrant?.id, vm.dotBridgeForeground, vm.selectedProfileId, vm.connected) {
+                    if (vm.dotBridgeForeground && bridgeGrant != null && vm.connected &&
+                        bridgeGrant.profileId == vm.selectedProfileId) vm.pollDotBridge(bridgeGrant)
+                }
+                val bridgeNavigation = vm.dotBridgeNavigation
+                LaunchedEffect(bridgeNavigation?.id, vm.activeId) {
+                    val request = bridgeNavigation ?: return@LaunchedEffect
+                    if (request.page == "threads" || vm.activeId == request.threadId) {
+                        settingsOpen = false
+                        workspacePage = request.page == "workspace"
+                    }
+                }
+                LaunchedEffect(bridgeNavigation?.id, destination, workspacePage, vm.activeId, settingsOpen) {
+                    val request = bridgeNavigation ?: return@LaunchedEffect
+                    if (!settingsOpen && dotBridgeNavigationMatches(request, destination, vm.activeId)) {
+                        withFrameNanos { }
+                        vm.finishDotBridgeNavigation(request.id, true)
+                    }
+                }
                 val fullscreenPreview = destination == "workspace" && workspaceTab == 5 && previewSources.isNotEmpty()
                 val markdownPageTheme = if (destination == "workspace") rememberWorkspaceTheme()
                     else rememberMarkdownTheme(dark = if (destination == "empty-chat" || destination == "thread-loading") false else isSystemInDarkTheme())
@@ -677,7 +697,8 @@ class MainActivity : ComponentActivity() {
             setIntent(Intent(this@MainActivity, MainActivity::class.java))
         }
     }
-    override fun onResume() { super.onResume(); vm.onForeground() }
+    override fun onResume() { super.onResume(); vm.onForeground(); vm.dotBridgeForeground = true }
+    override fun onPause() { vm.dotBridgeForeground = false; super.onPause() }
     override fun onStop() { vm.onBackground(); super.onStop() }
 }
 
